@@ -484,6 +484,7 @@ describe("Tomoserver E2E protocol & handlers", () => {
       const r = await postEnc(store, env, "/app_kitty/main", { sid, cmd, params: {}, seq: 1 });
       expect(r.ret, `unexpected ret for command ${cmd}`).toBe(
         [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN,
+          MAIN_CMD.PRODUCT_LEVELUP_START, MAIN_CMD.PRODUCT_LEVELUP_COMPLETE,
           MAIN_CMD.PANELMISSION_RECEIVE_REWARD].includes(cmd) ||
           [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE, MAIN_CMD.ADD_ROOM_CHARA,
             MAIN_CMD.REMOVE_ROOM_CHARA, MAIN_CMD.CHANGE_ROOM_CHARA].includes(cmd)
@@ -710,6 +711,70 @@ describe("Tomoserver E2E protocol & handlers", () => {
     });
     expect(completed.reward).toEqual([]);
     expect((await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.state).toBe(3);
+  });
+
+  it("levels up furniture only after the Squirrel level-table time and charges its configured costs", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "furniture-levelup-player",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const player = await store.getPlayer("furniture-levelup-player");
+    player.furnitures[0].exp = 4;
+    await store.savePlayer("furniture-levelup-player", player);
+    const start = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_LEVELUP_START, params: { uid: 1 }, seq: 1,
+    });
+    expect(start).toMatchObject({ ret: RESPONSE_SUCCEED, product_time: 60 });
+    let persisted = await store.getPlayer("furniture-levelup-player");
+    expect(persisted.furnitures[0].product).toMatchObject({ type: 2, id: 1, level_expected: 1 });
+    const update = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_UPDATE, params: {}, seq: 2,
+    });
+    expect(JSON.parse(update.production_list[0].costume_id_list)).toEqual([]);
+    await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_FINISH, params: { uids: [1] }, seq: 3,
+    });
+    persisted = await store.getPlayer("furniture-levelup-player");
+    expect(persisted.furnitures[0].product.state).toBe(2);
+    const early = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, params: { uid: 1 }, seq: 4,
+    });
+    expect(early.ret).toBe(RESPONSE_ERROR_OTHERS);
+    const completing = await store.getPlayer("furniture-levelup-player");
+    completing.furnitures[0].product.start_time -= 61;
+    await store.savePlayer("furniture-levelup-player", completing);
+    const complete = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, params: { uid: 1 }, seq: 5,
+    });
+    expect(complete.ret).toBe(RESPONSE_SUCCEED);
+    const saved = await store.getPlayer("furniture-levelup-player");
+    expect(saved.furnitures[0]).toMatchObject({ level: 2, exp: 0 });
+    expect(saved.gmoney).toBe(player.gmoney - 1);
+    expect(saved.furnitures[0].product).toBeUndefined();
+    expect(saved.room_edits[0].gmoney).toBe(player.room_edits[0].gmoney - 1);
+    const repeat = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, params: { uid: 1 }, seq: 6,
+    });
+    expect(repeat.ret).toBe(RESPONSE_ERROR_OTHERS);
+    saved.furnitures[0].exp = 4;
+    await store.savePlayer("furniture-levelup-player", saved);
+    const levelThreeStart = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_LEVELUP_START, params: { uid: 1 }, seq: 7,
+    });
+    expect(levelThreeStart.product_time).toBe(60);
+    persisted = await store.getPlayer("furniture-levelup-player");
+    expect(persisted.furnitures[0].product.level_expected).toBe(2);
+    persisted.furnitures[0].product.start_time -= 61;
+    await store.savePlayer("furniture-levelup-player", persisted);
+    const levelThreeComplete = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, params: { uid: 1 }, seq: 8,
+    });
+    expect(levelThreeComplete.ret).toBe(RESPONSE_SUCCEED);
+    expect((await store.getPlayer("furniture-levelup-player")).furnitures[0])
+      .toMatchObject({ level: 3, exp: 0 });
   });
 
   it("uses the first saved room amount for pool GM, matching FurnitureAmountData", async () => {

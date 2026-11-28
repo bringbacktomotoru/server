@@ -13,6 +13,7 @@ import {
 import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
 import { FURNITURE_PRODUCTION_IDS, FURNITURE_TYPE_13_IDS } from "../domain/furnitureProduction.js";
+import { FURNITURE_SETTINGS } from "../domain/furnitureCatalog.js";
 import {
   WORK_ACTIONS,
   WORK_CHARACTERS,
@@ -25,6 +26,14 @@ const PRODUCTION_SETTINGS = Object.freeze({
   2: { product_time: 300, tap_nums: [20, 20], wait_taps: [10, 20], limit_tap_time: 290 },
   3: { product_time: 300, tap_nums: [15, 15, 15], wait_taps: [10, 25, 40], limit_tap_time: 290 },
   4: { product_time: 300, tap_nums: [15, 15, 15], wait_taps: [20, 40, 60], limit_tap_time: 290 },
+});
+
+// level_settings[1] from game/squirrel/project/conf/level_table.conf.sq.
+// Only this table is represented by the bundled furniture configuration.
+const FURNITURE_LEVELUP = Object.freeze({
+  exp: [4, 4, 6, 10, 14, 20, 32, 44, 70, 120],
+  gm: [1, 1, 5, 10, 100, 300, 600, 1000, 1500, 2000],
+  time: [60, 60, 180, 300, 3600, 1800, 10800, 21600, 32400, 43200],
 });
 
 function findFurniture(ud, uid) {
@@ -321,7 +330,8 @@ export function registerGameplayHandlers() {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     const producerUid = extractIntParam(params, "uid", -1);
     const furniture = findFurniture(ud, producerUid);
-    if (!furniture?.product || gameServerTime() < furniture.product.start_time + furniture.product.product_time) {
+    if (furniture?.product?.type !== 1 ||
+        gameServerTime() < furniture.product.start_time + furniture.product.product_time) {
       return makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, null, -1);
     }
     furniture.product.state = 3;
@@ -329,17 +339,83 @@ export function registerGameplayHandlers() {
     return makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, { reward: [] });
   });
 
-  registerMain(MAIN_CMD.PRODUCT_LEVELUP_START, async () =>
-    makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_START, {
-      start_time: gameServerTime(),
-      product_time: 60,
-      reward_states: "[0]",
-    }),
-  );
+  registerMain(MAIN_CMD.PRODUCT_LEVELUP_START, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const furniture = findFurniture(ud, extractIntParam(params, "uid", -1));
+    const level = Math.trunc(Number(furniture?.level ?? 1));
+    const index = level - 1;
+    const knownFurniture = Object.hasOwn(FURNITURE_SETTINGS, String(furniture?.furniture_id));
+    const levelTableId = knownFurniture ? 1 : 0;
+    const tableIndex = Math.min(index, FURNITURE_LEVELUP.exp.length - 1);
+    const cost = levelTableId === 1 ? FURNITURE_LEVELUP.exp[tableIndex] : undefined;
+    const gm = levelTableId === 1 ? FURNITURE_LEVELUP.gm[tableIndex] : undefined;
+    const time = levelTableId === 1 ? FURNITURE_LEVELUP.time[tableIndex] : undefined;
+    if (
+      !furniture || !knownFurniture || furniture.product || !Number.isInteger(level) || level < 1 ||
+      level >= FURNITURE_LEVELUP.exp.length + 1 ||
+      cost === undefined || Number(furniture.exp ?? 0) < cost ||
+      Number(ud.gmoney ?? ud.gm ?? 0) < gm
+    ) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_START, null, RESPONSE_ERROR_OTHERS);
+    }
+    const now = gameServerTime();
+    furniture.product = {
+      uid: Number(furniture.uid),
+      type: 2,
+      id: levelTableId,
+      level_expected: level,
+      start_time: now,
+      product_time: time,
+      state: 2,
+      costume_id_list: [],
+      room_index: -1,
+      has_motion_reward: false,
+      reward_states: [],
+      tapped_num: 0,
+    };
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_START, {
+      start_time: now,
+      product_time: time,
+      reward_states: "[]",
+    });
+  });
 
-  registerMain(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, async () =>
-    makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE),
-  );
+  registerMain(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const furniture = findFurniture(ud, extractIntParam(params, "uid", -1));
+    const product = furniture?.product;
+    if (
+      product?.type !== 2 || product.state !== 2 ||
+      gameServerTime() < Number(product.start_time) + Number(product.product_time)
+    ) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, null, RESPONSE_ERROR_OTHERS);
+    }
+    const expectedLevel = Math.trunc(Number(product.level_expected));
+    if (
+      product.id !== 1 || !Number.isInteger(expectedLevel) ||
+      Math.trunc(Number(furniture.level ?? 1)) !== expectedLevel ||
+      !Object.hasOwn(FURNITURE_SETTINGS, String(furniture.furniture_id))
+    ) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, null, RESPONSE_ERROR_OTHERS);
+    }
+    const index = Math.min(expectedLevel - 1, FURNITURE_LEVELUP.exp.length - 1);
+    const cost = FURNITURE_LEVELUP.exp[index];
+    const gm = FURNITURE_LEVELUP.gm[index];
+    if (cost === undefined || gm === undefined) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, null, RESPONSE_ERROR_OTHERS);
+    }
+    if (!Number.isSafeInteger(cost) || !Number.isSafeInteger(gm) ||
+        Number(furniture.exp ?? 0) < cost || Number(ud.gmoney ?? ud.gm ?? 0) < gm) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, null, RESPONSE_ERROR_OTHERS);
+    }
+    furniture.exp = Number(furniture.exp ?? 0) - cost;
+    furniture.level = Math.trunc(Number(furniture.level ?? 1)) + 1;
+    addGm(ud, -gm);
+    delete furniture.product;
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE);
+  });
   registerMain(MAIN_CMD.PRODUCT_SHORTEN, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     const producerUid = extractIntParam(params, "uid", -1);
@@ -410,7 +486,7 @@ export function registerGameplayHandlers() {
     const now = gameServerTime();
     for (const rawUid of uids.slice(0, 50)) {
       const product = findFurniture(ud, Math.trunc(Number(rawUid)))?.product;
-      if (!product || product.state !== 2) continue;
+      if (!product || product.type !== 1 || product.state !== 2) continue;
       if (now >= product.start_time + product.product_time) product.state = 3;
     }
     if (uids.length) await store.savePlayer(uid, ud);

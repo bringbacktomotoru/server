@@ -23,6 +23,33 @@ function rollGachaReward(ud) {
   return JSON.stringify([rewardUid, 1, cosId, 1, 0, 1]);
 }
 
+// The original client sends progress deltas as a parallel pair of arrays. For
+// the opening board we only accept server-observable progress here: taps are
+// counted by COMUNICATION_TAP and furniture placement is checked against the
+// saved room layout (rather than trusting a client-supplied number).
+function panel101Mission(ud, id) {
+  return ud.panel_missions?.find((panel) => panel.id === 101)?.missions?.find((mission) => mission.id === id);
+}
+
+function updatePanel101Completion(ud, mission) {
+  if (!mission || mission.cleared) return;
+  const required = mission.id === 20 ? 100 : mission.id === 30 || mission.id === 40 ? 1 : null;
+  if (required !== null && Number(mission.progress ?? 0) >= required) {
+    mission.cleared = true;
+  }
+  const pm = ud.panel_missions?.find((panel) => panel.id === 101);
+  if (pm?.missions?.length && pm.missions.every((entry) => entry.cleared)) {
+    pm.all_cleared = true;
+  }
+}
+
+function hasFurniturePlaced(ud, furnitureId) {
+  const byUid = new Map((ud.furnitures ?? []).map((furniture) => [Number(furniture.uid), Number(furniture.furniture_id)]));
+  return (ud.room_edits ?? []).some((room) =>
+    (room.layouts ?? []).some((layout) => Array.isArray(layout) && byUid.get(Number(layout[0])) === furnitureId),
+  );
+}
+
 export function registerShopSocialHandlers() {
   // ---- Items & Happiness ----
   registerMain(MAIN_CMD.USE_ONCE_ITEM, async () => makeMainResponse(MAIN_CMD.USE_ONCE_ITEM));
@@ -31,6 +58,11 @@ export function registerShopSocialHandlers() {
   registerMain(MAIN_CMD.COMUNICATION_TAP, async ({ store, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     addGm(ud, 20);
+    const taps = panel101Mission(ud, 20);
+    if (taps && !taps.cleared) {
+      taps.progress = Math.min(100, Math.max(0, Number(taps.progress ?? 0)) + 1);
+      updatePanel101Completion(ud, taps);
+    }
     await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.COMUNICATION_TAP, {
       add_gm: 20,
@@ -47,24 +79,73 @@ export function registerShopSocialHandlers() {
   });
 
   // ---- Panel Missions & Dialog ----
-  registerMain(MAIN_CMD.PANELMISSION_SELECT, async () =>
-    makeMainResponse(MAIN_CMD.PANELMISSION_SELECT),
-  );
-  registerMain(MAIN_CMD.PANELMISSION_SEND_PROGRESS, async () =>
-    makeMainResponse(MAIN_CMD.PANELMISSION_SEND_PROGRESS),
-  );
-  registerMain(MAIN_CMD.PANELMISSION_SETPIECE, async () =>
-    makeMainResponse(MAIN_CMD.PANELMISSION_SETPIECE),
-  );
-  registerMain(MAIN_CMD.PANELMISSION_SHOWEDEVENT, async () =>
-    makeMainResponse(MAIN_CMD.PANELMISSION_SHOWEDEVENT, { clear_date: gameServerTime() }),
-  );
-  registerMain(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, async () =>
-    makeMainResponse(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, {
+  registerMain(MAIN_CMD.PANELMISSION_SELECT, async ({ store, params, uid, config }) => {
+    const pmid = extractIntParam(params, "panel_mission_id", -1);
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const pm = ud.panel_missions?.find((entry) => entry.id === pmid);
+    if (pm && !pm.received_reward) {
+      for (const room of ud.room_edits ?? []) room.panel_mission_id = pmid;
+      await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.PANELMISSION_SELECT);
+  });
+  registerMain(MAIN_CMD.PANELMISSION_SEND_PROGRESS, async ({ store, params, uid, config }) => {
+    const ids = params?.mission_ids;
+    const progresses = params?.progresses;
+    if (Array.isArray(ids) && Array.isArray(progresses)) {
+      const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+      let changed = false;
+      for (let i = 0; i < Math.min(ids.length, progresses.length, 50); i++) {
+        const id = Math.trunc(Number(ids[i]));
+        const mission = panel101Mission(ud, id);
+        if (!mission || mission.cleared) continue;
+        // Client progress is not authoritative. Currently supported board
+        // objectives are derived from persistent server state / server events.
+        const targetFurniture = id === 30 ? 8407 : id === 40 ? 8402 : null;
+        if (targetFurniture !== null && hasFurniturePlaced(ud, targetFurniture) && !mission.cleared) {
+          mission.progress = 1;
+          updatePanel101Completion(ud, mission);
+          changed = true;
+        }
+      }
+      if (changed) await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.PANELMISSION_SEND_PROGRESS);
+  });
+  registerMain(MAIN_CMD.PANELMISSION_SETPIECE, async ({ store, params, uid, config }) => {
+    const pmid = extractIntParam(params, "panel_mission_id", -1);
+    const ids = Array.isArray(params?.mission_ids) ? params.mission_ids : [];
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const pm = ud.panel_missions?.find((entry) => entry.id === pmid);
+    let changed = false;
+    for (const m of pm?.missions ?? []) {
+      if (ids.some((id) => Math.trunc(Number(id)) === m.id) && m.cleared && !m.set_piece) {
+        m.set_piece = true;
+        changed = true;
+      }
+    }
+    if (changed) await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PANELMISSION_SETPIECE);
+  });
+  registerMain(MAIN_CMD.PANELMISSION_SHOWEDEVENT, async ({ store, params, uid, config }) => {
+    const pmid = extractIntParam(params, "panel_mission_id", -1);
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const pm = ud.panel_missions?.find((entry) => entry.id === pmid);
+    if (pm?.all_cleared && pm.clear_date < 0) {
+      pm.clear_date = gameServerTime();
+      await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.PANELMISSION_SHOWEDEVENT, { clear_date: pm?.clear_date ?? -1 });
+  });
+  registerMain(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, async () => {
+    // No reward can be issued safely until the original reward definition is
+    // available to the server. In particular, never persist a false receipt.
+    return makeMainResponse(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, {
+      reward: "[]",
       new_panel_mission_ids: "[]",
       set_panel_mission_id: -1,
-    }),
-  );
+    });
+  });
 
   registerMain(MAIN_CMD.SELECT_REPLYKEY, async ({ store, params, uid, config }) => {
     const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);

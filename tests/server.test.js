@@ -42,8 +42,19 @@ function consumeUserdataArray(datas) {
   const fNum = get();
   parsed.furnitures = [];
   for (let i = 0; i < fNum; i++) {
-    const [fid, uid, _exp, lvl, _viewIdx, ptype, roomId] = Array.from({ length: 7 }, get);
-    expect(ptype).toBe(0);
+    const [fid, uid, _exp, lvl, _viewIdx, ptype] = Array.from({ length: 6 }, get);
+    if (ptype > 0) {
+      for (let j = 0; j < 5; j++) get(); // producer uid, type, product id, start, duration
+      get(); // state
+      const costumeCount = get();
+      for (let j = 0; j < costumeCount; j++) get();
+      get(); // room index
+      get(); // motion reward flag
+      const stateCount = get();
+      for (let j = 0; j < stateCount; j++) get();
+      get(); // tapped count
+    }
+    const roomId = get();
     parsed.furnitures.push({ furniture_id: fid, uid, level: lvl, room_id: roomId });
   }
 
@@ -465,11 +476,12 @@ describe("Tomoserver E2E protocol & handlers", () => {
 
     for (const cmd of allCmds) {
       const r = await postEnc(store, env, "/app_kitty/main", { sid, cmd, params: {}, seq: 1 });
-      if ([MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE].includes(cmd)) {
-        expect(r.ret).not.toBe(RESPONSE_SUCCEED);
-      } else {
-        expect(r.ret).toBe(RESPONSE_SUCCEED);
-      }
+      expect(r.ret, `unexpected ret for command ${cmd}`).toBe(
+        [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE].includes(cmd) ||
+          [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE].includes(cmd)
+          ? -1
+          : RESPONSE_SUCCEED,
+      );
       expect(r.cmd).toBe(cmd);
     }
   });
@@ -585,6 +597,82 @@ describe("Tomoserver E2E protocol & handlers", () => {
       sid, cmd: MAIN_CMD.SELL_FURNITURE, params: 999999, seq: 1,
     });
     expect(rejected.ret).not.toBe(RESPONSE_SUCCEED);
+  });
+
+  it("starts, persists, and reports production using furniture production settings", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-player",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+
+    const started = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_START,
+      params: { uid: 1, costumeIds: [109001], roomIndex: 0 },
+      seq: 1,
+    });
+    expect(started.ret).toBe(RESPONSE_SUCCEED);
+    expect(started.product_time).toBe(300);
+    expect(JSON.parse(started.reward_states)).toEqual([0, 1, 2, 3]);
+
+    const update = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_UPDATE,
+      params: {},
+      seq: 2,
+    });
+    expect(update.production_list).toHaveLength(1);
+    expect(update.production_list[0]).toMatchObject({
+      uid: 1,
+      type: 1,
+      id: 1,
+      product_time: 300,
+      state: 2,
+      costume_id_list: "[109001]",
+    });
+
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE,
+      params: { uids: [1], new_reward_states: [3] },
+      seq: 3,
+    });
+    expect(
+      (await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.reward_states,
+    ).toEqual([0, 1, 2, 3]);
+
+    const waiting = await store.getPlayer("production-player");
+    waiting.furnitures.find((f) => f.uid === 1).product.start_time -= 6;
+    await store.savePlayer("production-player", waiting);
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE,
+      params: { uids: [1], new_reward_states: [1] },
+      seq: 4,
+    });
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_TAP,
+      params: { uid: 1 },
+      seq: 5,
+    });
+    const saved = await store.getPlayer("production-player");
+    expect(saved.furnitures.find((f) => f.uid === 1).product.tapped_num).toBe(1);
+
+    const product = saved.furnitures.find((f) => f.uid === 1).product;
+    product.start_time -= product.product_time + 1;
+    await store.savePlayer("production-player", saved);
+    const completed = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_COMPLETE,
+      params: { uid: 1 },
+      seq: 6,
+    });
+    expect(completed.reward).toEqual([]);
+    expect((await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.state).toBe(3);
   });
 
   it("enforces fail-closed security controls against abuse and injection", async () => {

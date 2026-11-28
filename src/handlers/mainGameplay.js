@@ -12,6 +12,32 @@ import {
 } from "../domain/userData.js";
 import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
+import { FURNITURE_PRODUCTION_IDS } from "../domain/furnitureProduction.js";
+
+const PRODUCTION_SETTINGS = Object.freeze({
+  1: { product_time: 300, tap_nums: [30], wait_taps: [10], limit_tap_time: 290 },
+  2: { product_time: 300, tap_nums: [20, 20], wait_taps: [10, 20], limit_tap_time: 290 },
+  3: { product_time: 300, tap_nums: [15, 15, 15], wait_taps: [10, 25, 40], limit_tap_time: 290 },
+  4: { product_time: 300, tap_nums: [15, 15, 15], wait_taps: [20, 40, 60], limit_tap_time: 290 },
+});
+
+function findFurniture(ud, uid) {
+  return (ud.furnitures ?? []).find((f) => Number(f.uid) === uid);
+}
+
+function productionList(ud) {
+  return (ud.furnitures ?? [])
+    .filter((f) => f.product)
+    .map((f) => ({ uid: f.uid, ...f.product }));
+}
+
+function serializableProduction(product) {
+  return {
+    ...product,
+    costume_id_list: JSON.stringify(product.costume_id_list ?? []),
+    reward_states: JSON.stringify(product.reward_states ?? []),
+  };
+}
 
 // costume_action_settings[1..3] are the default Hello Kitty actions in the
 // shipped costume settings. The repository does not currently load Squirrel
@@ -230,21 +256,68 @@ export function registerGameplayHandlers() {
   );
 
   // ---- Production ----
-  registerMain(MAIN_CMD.PRODUCT_UPDATE, async () =>
-    makeMainResponse(MAIN_CMD.PRODUCT_UPDATE, { production_list: [] }),
-  );
+  registerMain(MAIN_CMD.PRODUCT_UPDATE, async ({ store, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    return makeMainResponse(MAIN_CMD.PRODUCT_UPDATE, {
+      production_list: productionList(ud).map(serializableProduction),
+    });
+  });
 
-  registerMain(MAIN_CMD.PRODUCT_START, async () =>
-    makeMainResponse(MAIN_CMD.PRODUCT_START, {
-      start_time: gameServerTime(),
-      product_time: 60,
-      reward_states: "[0]",
-    }),
-  );
+  registerMain(MAIN_CMD.PRODUCT_START, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const producerUid = extractIntParam(params, "uid", -1);
+    const furniture = findFurniture(ud, producerUid);
+    const productionId = FURNITURE_PRODUCTION_IDS.get(Number(furniture?.furniture_id));
+    const setting = PRODUCTION_SETTINGS[productionId];
+    if (!furniture || !setting || furniture.product) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_START, null, -1);
+    }
+    const costumeIds = Array.isArray(params?.costumeIds)
+      ? params.costumeIds.map(Number).filter(Number.isInteger).slice(0, 20)
+      : [];
+    if (costumeIds.length === 0 || costumeIds.some((id) => !(ud.costumes ?? []).some((c) => c.id === id))) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_START, null, -1);
+    }
+    if ((ud.furnitures ?? []).some((f) =>
+      f.product?.type === 1 && (f.product.costume_id_list ?? []).some((id) => costumeIds.includes(id)))) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_START, null, -1);
+    }
+    const now = gameServerTime();
+    const product = {
+      uid: producerUid,
+      type: 1,
+      id: productionId,
+      start_time: now,
+      product_time: setting.product_time,
+      state: 2,
+      costume_id_list: costumeIds,
+      room_index: extractIntParam(params, "roomIndex", -1),
+      has_motion_reward: false,
+      reward_states: [0, 1, 2, 3],
+      tapped_num: 0,
+      pool_tap_num: 0,
+      next_rewardstate_time: now + 5,
+    };
+    furniture.product = product;
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PRODUCT_START, {
+      start_time: now,
+      product_time: setting.product_time,
+      reward_states: JSON.stringify(product.reward_states),
+    });
+  });
 
-  registerMain(MAIN_CMD.PRODUCT_COMPLETE, async () =>
-    makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, { reward: [] }),
-  );
+  registerMain(MAIN_CMD.PRODUCT_COMPLETE, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const producerUid = extractIntParam(params, "uid", -1);
+    const furniture = findFurniture(ud, producerUid);
+    if (!furniture?.product || gameServerTime() < furniture.product.start_time + furniture.product.product_time) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, null, -1);
+    }
+    furniture.product.state = 3;
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, { reward: [] });
+  });
 
   registerMain(MAIN_CMD.PRODUCT_LEVELUP_START, async () =>
     makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_START, {
@@ -259,33 +332,106 @@ export function registerGameplayHandlers() {
   );
   registerMain(MAIN_CMD.PRODUCT_SHORTEN, async () => makeMainResponse(MAIN_CMD.PRODUCT_SHORTEN));
 
-  registerMain(MAIN_CMD.PRODUCT_CANCEL, async ({ params }) =>
-    makeMainResponse(MAIN_CMD.PRODUCT_CANCEL, { uid: extractIntParam(params, "uid", 0) }),
-  );
+  registerMain(MAIN_CMD.PRODUCT_CANCEL, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const producerUid = extractIntParam(params, "uid", -1);
+    const furniture = findFurniture(ud, producerUid);
+    if (furniture?.product) {
+      delete furniture.product;
+      await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.PRODUCT_CANCEL, { uid: producerUid });
+  });
 
   registerMain(MAIN_CMD.PRODUCT_DELIVER_COMPLETE, async () =>
     makeMainResponse(MAIN_CMD.PRODUCT_DELIVER_COMPLETE),
   );
-  registerMain(MAIN_CMD.PRODUCT_FINISH, async () => makeMainResponse(MAIN_CMD.PRODUCT_FINISH));
-
-  registerMain(MAIN_CMD.PRODUCT_RECIEVE_TIMEOUT, async ({ params }) =>
-    makeMainResponse(MAIN_CMD.PRODUCT_RECIEVE_TIMEOUT, { uid: extractIntParam(params, "uid", 0) }),
-  );
-
-  registerMain(MAIN_CMD.PRODUCT_TAP, async ({ store, uid, config }) => {
+  registerMain(MAIN_CMD.PRODUCT_FINISH, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    addGm(ud, 10);
-    await store.savePlayer(uid, ud);
+    const uids = Array.isArray(params?.uids) ? params.uids : [];
+    const now = gameServerTime();
+    for (const rawUid of uids.slice(0, 50)) {
+      const product = findFurniture(ud, Math.trunc(Number(rawUid)))?.product;
+      if (!product || product.state !== 2) continue;
+      if (now >= product.start_time + product.product_time) product.state = 3;
+    }
+    if (uids.length) await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PRODUCT_FINISH);
+  });
+
+  registerMain(MAIN_CMD.PRODUCT_RECIEVE_TIMEOUT, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const producerUid = extractIntParam(params, "uid", -1);
+    const furniture = findFurniture(ud, producerUid);
+    const product = furniture?.product;
+    if (
+      product?.type === 1 &&
+      product.state === 3 &&
+      gameServerTime() >= product.start_time + product.product_time + 36000
+    ) {
+      delete furniture.product;
+      await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.PRODUCT_RECIEVE_TIMEOUT, { uid: producerUid });
+  });
+
+  registerMain(MAIN_CMD.PRODUCT_TAP, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const producerUid = extractIntParam(params, "uid", -1);
+    const furniture = findFurniture(ud, producerUid);
+    const product = furniture?.product;
+    if (product?.type === 1 && product.state === 2) {
+      const setting = PRODUCTION_SETTINGS[product.id];
+      if (
+        setting &&
+        product.reward_states?.[0] === 1 &&
+        product.tapped_num < setting.tap_nums.reduce((sum, n) => sum + n, 0) &&
+        gameServerTime() <= product.start_time + setting.limit_tap_time
+      ) {
+        product.tapped_num++;
+        product.pool_tap_num++;
+        await store.savePlayer(uid, ud);
+      }
+    }
     return makeMainResponse(MAIN_CMD.PRODUCT_TAP, {
-      add_gm: 10,
+      add_gm: 0,
       bonus_hapiness: 0,
       bonus_recover_time: -1,
     });
   });
 
-  registerMain(MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE, async () =>
-    makeMainResponse(MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE, { finished_uids: null }),
-  );
+  registerMain(MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const uids = Array.isArray(params?.uids) ? params.uids : [];
+    const states = Array.isArray(params?.new_reward_states) ? params.new_reward_states : [];
+    const finished = [];
+    for (let i = 0; i < Math.min(uids.length, states.length, 50); i++) {
+      const product = findFurniture(ud, Math.trunc(Number(uids[i])))?.product;
+      if (!product || product.type !== 1) continue;
+      const now = gameServerTime();
+      const setting = PRODUCTION_SETTINGS[product.id];
+      const current = product.reward_states?.[0];
+      const next = product.reward_states?.[1];
+      const canAdvance =
+        (current === 0 && now >= product.start_time + 5) ||
+        (current === 1 &&
+          (product.tapped_num >= setting?.tap_nums.reduce((sum, n) => sum + n, 0) ||
+            now >= product.start_time + (setting?.limit_tap_time ?? 0))) ||
+        (current === 2 && now >= product.start_time + product.product_time);
+      const newState = Math.trunc(Number(states[i]));
+      if (!canAdvance || newState !== next) continue;
+      product.reward_states.shift();
+      product.next_rewardstate_time = next < 3 ? now + 5 : -1;
+      if (newState === 3) {
+        product.state = 3;
+        finished.push(product.uid);
+      }
+    }
+    if (uids.length > 0) await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE, {
+      finished_uids: finished.length ? JSON.stringify(finished) : null,
+    });
+  });
 
   // ---- Furniture & Room Layout ----
   registerMain(MAIN_CMD.LAYOUT_EDIT, async () => makeMainResponse(MAIN_CMD.LAYOUT_EDIT));

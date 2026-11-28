@@ -224,15 +224,37 @@ export function serializeUserdata(ud) {
   const furnitures = Array.isArray(ud.furnitures) ? ud.furnitures : [];
   out.push(furnitures.length);
   for (const f of furnitures) {
+    const product = f.product && typeof f.product === "object" ? f.product : null;
     out.push(
       toInt(f.furniture_id),
       toInt(f.uid),
       toInt(f.exp, 0),
       toInt(f.level, 1),
       toInt(f.current_view_index, 0),
-      toInt(f.product_type, 0),
-      toInt(f.room_id ?? f.room_idx, 1),
     );
+    if (!product) {
+      out.push(0);
+    } else {
+      const costumeIds = Array.isArray(product.costume_id_list) ? product.costume_id_list : [];
+      const states = Array.isArray(product.reward_states) ? product.reward_states : [];
+      out.push(
+        toInt(product.type),
+        toInt(product.uid, f.uid),
+        toInt(product.type),
+        toInt(product.id, 1),
+        toInt(product.start_time),
+        toInt(product.product_time, -1),
+        toInt(product.state),
+        costumeIds.length,
+        ...costumeIds.map((id) => toInt(id)),
+        toInt(product.room_index, -1),
+        product.has_motion_reward ? 1 : 0,
+        states.length,
+        ...states.map((state) => toInt(state)),
+        toInt(product.tapped_num),
+      );
+    }
+    out.push(toInt(f.room_id ?? f.room_idx, 1));
   }
 
   // 2. RoomSlotData list

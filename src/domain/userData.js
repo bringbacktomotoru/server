@@ -286,11 +286,35 @@ export function serializeUserdata(ud) {
       motions.length,
     );
     for (const m of motions) out.push(toInt(m));
-    out.push(0); // has_work_data = 0
+    const work = c.work_data;
+    out.push(work ? 1 : 0);
+    if (work) {
+      out.push(
+        toInt(work.state, 1),
+        toInt(work.start_time),
+        toInt(work.costume_id, toInt(c.id)),
+        toInt(work.work_id),
+        toInt(work.room_id, 1),
+      );
+    }
   }
 
   // 7. WorkRewardData list
-  out.push(0);
+  const workRewards =
+    ud.work_rewards && typeof ud.work_rewards === "object" ? Object.entries(ud.work_rewards) : [];
+  out.push(workRewards.length);
+  for (const [costumeId, actions] of workRewards) {
+    const entries = actions && typeof actions === "object" ? Object.entries(actions) : [];
+    out.push(toInt(costumeId), entries.length);
+    for (const [workId, indices] of entries) {
+      const list = Array.isArray(indices) ? indices : [];
+      out.push(toInt(workId), list.length);
+      for (const index of list) out.push(toInt(index));
+    }
+    // The shipped CostumeActionSetting settings currently use reward_version=0.
+    out.push(entries.length);
+    for (const [workId] of entries) out.push(toInt(workId), 0);
+  }
 
   // 8. Items map (id:int, nums:int)
   const items = ud.items && typeof ud.items === "object" ? Object.entries(ud.items) : [];

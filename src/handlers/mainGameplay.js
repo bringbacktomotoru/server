@@ -2,7 +2,7 @@
  * Costumes, Work, Production, Furniture Layout, and Room Character handlers.
  */
 
-import { FIRST_COSTUME_IDS, MAIN_CMD } from "../constants.js";
+import { FIRST_COSTUME_IDS, MAIN_CMD, RESPONSE_INCOMPLETE } from "../constants.js";
 import {
   addGm,
   allocUid,
@@ -12,6 +12,36 @@ import {
 } from "../domain/userData.js";
 import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
+
+// costume_action_settings[1..3] are the default Hello Kitty actions in the
+// shipped costume settings. The repository does not currently load Squirrel
+// settings at runtime; keep the supported server-side work table explicit.
+const WORK_SETTINGS = {
+  1: { time: 30, health: 1, gm: 3, costumeExp: 1, roomExp: 1, rewards: [[5, 7001, 1, 34], [5, 6903, 1, 33], [5, 7105, 1, 33]] },
+  2: { time: 3600, health: 200, gm: 50, costumeExp: 10, roomExp: 5, rewards: [[3, 0, 100, 25], [2, 0, 3, 15], [9, 100, 1, 10], [5, 1706, 1, 16], [5, 6002, 1, 16], [5, 5603, 1, 17]] },
+  3: { time: 10800, health: 500, gm: 120, costumeExp: 25, roomExp: 10, rewards: [[3, 0, 250, 25], [2, 0, 3, 10], [9, 101, 1, 10], [5, 3901, 1, 11], [5, 6401, 1, 11], [5, 1903, 1, 11], [5, 1901, 1, 11], [5, 1711, 1, 11]] },
+};
+const DEFAULT_COSTUME_ACTIONS = { 109001: [1, 2, 3] };
+
+function workParams(params) {
+  const values = Array.isArray(params) ? params : [];
+  const costumeId = Number(values[0] ?? (typeof params === "number" ? params : params?.costume_id));
+  const second = values[1] ?? params?.work_id ?? params?.action_index ?? 0;
+  return { costumeId: Math.trunc(costumeId), selection: Math.trunc(Number(second)) };
+}
+
+function workCostume(ud, costumeId) {
+  return Array.isArray(ud.costumes) ? ud.costumes.find((c) => Number(c.id) === costumeId) : null;
+}
+
+function pickWorkReward(setting, rewardData) {
+  const known = new Set(rewardData?.[setting.id] ?? []);
+  const available = setting.rewards.map((r, index) => ({ r, index })).filter(({ index }) => !known.has(index));
+  if (!available.length) return null;
+  const total = available.reduce((sum, { r }) => sum + r[3], 0);
+  let roll = Math.random() * total;
+  return available.find(({ r }) => (roll -= r[3]) < 0) ?? available[available.length - 1];
+}
 
 function extractFurnitureId(params) {
   if (params && typeof params === "object" && !Array.isArray(params)) {
@@ -38,38 +68,109 @@ export function registerGameplayHandlers() {
     return makeMainResponse(MAIN_CMD.SELECT_FIRST_COSTUME, { costume_id: cosId });
   });
 
-  registerMain(MAIN_CMD.WORK_START, async ({ params }) => {
-    const workId = extractIntParam(params, "work_id", 1);
+  registerMain(MAIN_CMD.WORK_START, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const { costumeId, selection } = workParams(params);
+    const actions = DEFAULT_COSTUME_ACTIONS[costumeId];
+    const costume = workCostume(ud, costumeId);
+    const workId = actions?.[selection] ?? -1;
+    const setting = WORK_SETTINGS[workId];
+    if (costume && setting && !costume.work_data && Number(costume.health ?? 100) >= setting.health) {
+      const start = gameServerTime();
+      costume.health = Math.max(0, Number(costume.health ?? 100) - setting.health);
+      costume.work_data = { state: 1, start_time: start, costume_id: costumeId, work_id: workId, room_id: 1 };
+      await store.savePlayer(uid, ud);
+      return makeMainResponse(MAIN_CMD.WORK_START, { work_id: workId, start_time: start });
+    }
     return makeMainResponse(MAIN_CMD.WORK_START, {
-      work_id: workId,
+      work_id: -1,
       start_time: gameServerTime(),
     });
   });
 
-  registerMain(MAIN_CMD.WORK_UPDATE, async () =>
-    makeMainResponse(MAIN_CMD.WORK_UPDATE, { remaining_time: 0 }),
-  );
+  registerMain(MAIN_CMD.WORK_UPDATE, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const costume = workCostume(ud, workParams(params).costumeId);
+    const work = costume?.work_data;
+    const setting = WORK_SETTINGS[work?.work_id];
+    const remaining = work && setting ? Math.max(0, work.start_time + setting.time - gameServerTime()) : 0;
+    return makeMainResponse(
+      MAIN_CMD.WORK_UPDATE,
+      { remaining_time: remaining },
+      remaining ? RESPONSE_INCOMPLETE : 1,
+    );
+  });
 
   registerMain(MAIN_CMD.WORK_COMPLETE, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    const workId = extractIntParam(params, "work_id", 1);
-    addGm(ud, 200);
+    const costumeId = Array.isArray(params) ? Math.trunc(Number(params[0])) : extractIntParam(params, "costume_id", -1);
+    const costume = workCostume(ud, costumeId);
+    const work = costume?.work_data;
+    const setting = WORK_SETTINGS[work?.work_id];
+    if (!work || !setting || work.start_time + setting.time > gameServerTime()) {
+      return makeMainResponse(MAIN_CMD.WORK_COMPLETE, { work_id: work?.work_id ?? -1, reward_index: -1 });
+    }
+    const collected = ud.work_rewards?.[costumeId]?.[work.work_id] ?? [];
+    const { r, index } = pickWorkReward({ ...setting, id: work.work_id }, { [work.work_id]: collected });
+    const granted = r ?? [3, 0, setting.gm, 100];
+    const rewardIds = [allocUid(ud), allocUid(ud), allocUid(ud), allocUid(ud)];
+    const roomId = Number(work.room_id ?? 1);
+    addGm(ud, setting.gm + (granted[0] === 3 ? granted[2] : 0));
+    costume.exp = Number(costume.exp ?? 0) + (setting.costumeExp ?? 0);
+    if (granted[0] === 2) ud.freerm = Number(ud.freerm ?? 0) + granted[2];
+    else if (granted[0] === 5) {
+      ud.furnitures ??= [];
+      ud.furnitures.push({ furniture_id: granted[1], uid: rewardIds[3], exp: 0, level: 1, current_view_index: 0, product_type: 0, room_id: 1 });
+    } else if (granted[0] === 9) {
+      const character = ud.characters?.find((c) => Number(c.id) === Math.floor(costumeId / 1000));
+      if (character && !character.motions.includes(granted[1])) character.motions.push(granted[1]);
+    }
+    if (index !== undefined) {
+      ud.work_rewards ??= {};
+      ud.work_rewards[costumeId] ??= {};
+      ud.work_rewards[costumeId][work.work_id] ??= [];
+      ud.work_rewards[costumeId][work.work_id].push(index);
+    }
+    delete costume.work_data;
     await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.WORK_COMPLETE, {
-      work_id: workId,
-      reward_index: 0,
-      reward0: null,
+      work_id: work.work_id,
+      reward_index: index ?? -1,
+      reward0: JSON.stringify([rewardIds[0], 11, costumeId, setting.costumeExp ?? 0, costumeId]),
+      reward1: JSON.stringify([rewardIds[1], 13, roomId, setting.roomExp ?? 0, roomId]),
+      reward2: JSON.stringify([rewardIds[2], 3, 0, setting.gm, 0]),
+      reward3: JSON.stringify([rewardIds[3], granted[0], granted[1], granted[2], granted[0] === 5 ? rewardIds[3] : 0]),
     });
   });
 
-  registerMain(MAIN_CMD.WORK_CANCEL, async ({ params }) => {
-    const workId = extractIntParam(params, "work_id", 1);
+  registerMain(MAIN_CMD.WORK_CANCEL, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const costumeId = Array.isArray(params) ? Math.trunc(Number(params[0])) : extractIntParam(params, "costume_id", -1);
+    const costume = workCostume(ud, costumeId);
+    const workId = costume?.work_data?.work_id ?? -1;
+    if (costume?.work_data) {
+      costume.health = Math.min(100, Number(costume.health ?? 0) + (WORK_SETTINGS[workId]?.health ?? 0));
+      delete costume.work_data;
+      await store.savePlayer(uid, ud);
+    }
     return makeMainResponse(MAIN_CMD.WORK_CANCEL, { work_id: workId });
   });
 
   registerMain(MAIN_CMD.WORK_SHORTENING, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    const workId = extractIntParam(params, "work_id", 1);
+    const costumeId = Array.isArray(params) ? Math.trunc(Number(params[0])) : extractIntParam(params, "costume_id", -1);
+    const costume = workCostume(ud, costumeId);
+    const work = costume?.work_data;
+    const workId = work?.work_id ?? -1;
+    const remaining = work ? Math.max(0, work.start_time + (WORK_SETTINGS[workId]?.time ?? 0) - gameServerTime()) : 0;
+    const cost = remaining > 0 ? Math.floor(remaining / 180) + 1 : 0;
+    if (cost && Number(ud.freerm ?? 0) + Number(ud.rmoney ?? 0) >= cost) {
+      const free = Math.min(Number(ud.freerm ?? 0), cost);
+      ud.freerm = Number(ud.freerm ?? 0) - free;
+      ud.rmoney = Number(ud.rmoney ?? 0) - (cost - free);
+      work.start_time -= remaining;
+      await store.savePlayer(uid, ud);
+    }
     return makeMainResponse(MAIN_CMD.WORK_SHORTENING, {
       work_id: workId,
       rmoney: Math.trunc(Number(ud.rmoney ?? 0)),

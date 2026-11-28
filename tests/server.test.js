@@ -470,6 +470,58 @@ describe("Tomoserver E2E protocol & handlers", () => {
     }
   });
 
+  it("persists, times and pays work once", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "work-player",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const started = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_START,
+      params: [109001, 0],
+    });
+    expect(started.work_id).toBe(1);
+    const active = await store.getPlayer("work-player");
+    expect(active.costumes[0].work_data).toMatchObject({ work_id: 1, costume_id: 109001 });
+
+    const remaining = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_UPDATE,
+      params: 109001,
+    });
+    expect(remaining.remaining_time).toBeGreaterThan(0);
+    expect((await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_COMPLETE,
+      params: 109001,
+    })).reward_index).toBe(-1);
+
+    active.costumes[0].work_data.start_time -= 31;
+    await store.savePlayer("work-player", active);
+    const complete = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_COMPLETE,
+      params: 109001,
+    });
+    expect(complete.work_id).toBe(1);
+    expect(complete.reward_index).toBeGreaterThanOrEqual(0);
+    const afterFirstClaim = await store.getPlayer("work-player");
+    expect(afterFirstClaim.costumes[0].work_data).toBeUndefined();
+    const paidItems = afterFirstClaim.furnitures.filter((f) => [7001, 6903, 7105].includes(f.furniture_id));
+    expect(paidItems).toHaveLength(1);
+
+    const replay = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_COMPLETE,
+      params: 109001,
+    });
+    expect(replay.reward_index).toBe(-1);
+    expect((await store.getPlayer("work-player")).furnitures.filter((f) => [7001, 6903, 7105].includes(f.furniture_id))).toHaveLength(1);
+  });
+
   it("enforces fail-closed security controls against abuse and injection", async () => {
     const store = new MemoryStore();
     const env = makeEnv();

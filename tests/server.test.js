@@ -160,20 +160,24 @@ function consumeUserdataArray(datas) {
 
   // 16. Panel missions
   const pmNum = get();
+  parsed.panel_missions = [];
   for (let i = 0; i < pmNum; i++) {
-    get(); // id
+    const id = get();
     const mLen = get();
+    const missions = [];
     for (let j = 0; j < mLen; j++) {
+      const missionId = get();
       get();
       get();
       get();
-      get();
+      missions.push(missionId);
     }
     get(); // all_cleared
     get(); // clear_date
     get(); // received_reward
     const prevLen = get();
     for (let j = 0; j < prevLen; j++) get();
+    parsed.panel_missions.push({ id, missions });
   }
 
   // 17. Reply records
@@ -479,7 +483,8 @@ describe("Tomoserver E2E protocol & handlers", () => {
     for (const cmd of allCmds) {
       const r = await postEnc(store, env, "/app_kitty/main", { sid, cmd, params: {}, seq: 1 });
       expect(r.ret, `unexpected ret for command ${cmd}`).toBe(
-        [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN].includes(cmd) ||
+        [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN,
+          MAIN_CMD.PANELMISSION_RECEIVE_REWARD].includes(cmd) ||
           [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE].includes(cmd)
           ? -1
           : RESPONSE_SUCCEED,

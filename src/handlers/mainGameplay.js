@@ -12,7 +12,7 @@ import {
 } from "../domain/userData.js";
 import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
-import { FURNITURE_PRODUCTION_IDS } from "../domain/furnitureProduction.js";
+import { FURNITURE_PRODUCTION_IDS, FURNITURE_TYPE_13_IDS } from "../domain/furnitureProduction.js";
 
 const PRODUCTION_SETTINGS = Object.freeze({
   1: { product_time: 300, tap_nums: [30], wait_taps: [10], limit_tap_time: 290 },
@@ -299,6 +299,14 @@ export function registerGameplayHandlers() {
       next_rewardstate_time: now + 5,
     };
     furniture.product = product;
+    const openingPanel = ud.panel_missions?.find((panel) => panel.id === 101);
+    const startProductionMission = openingPanel?.missions?.find((mission) => mission.id === 10);
+    if (FURNITURE_TYPE_13_IDS.has(Number(furniture.furniture_id)) &&
+        startProductionMission && !startProductionMission.cleared) {
+      startProductionMission.progress = Math.max(1, Number(startProductionMission.progress ?? 0));
+      startProductionMission.cleared = true;
+      if (openingPanel.missions.every((mission) => mission.cleared)) openingPanel.all_cleared = true;
+    }
     await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.PRODUCT_START, {
       start_time: now,

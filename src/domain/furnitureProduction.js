@@ -1,4 +1,9 @@
 // Extracted from game/squirrel/project/conf/furnitures.conf.sq.
+// TYPE_NUMS_USEFURNITURE's type=13 targets (missions.conf.sq:10).
+export const FURNITURE_TYPE_13_IDS = new Set([
+  907, 10007, 3607, 10107, 6606, 10806, 7006, 11206, 7106,
+]);
+
 export const FURNITURE_PRODUCTION_IDS = new Map([
   [101, 1],
   [104, 4],

@@ -62,6 +62,8 @@ function hasFurniturePlaced(ud, furnitureId) {
   );
 }
 
+const PANEL_102_MISSION_IDS = [110, 120, 130, 140, 150, 160, 170, 180, 190];
+
 export function registerShopSocialHandlers() {
   // ---- Items & Happiness ----
   registerMain(MAIN_CMD.USE_ONCE_ITEM, async () => makeMainResponse(MAIN_CMD.USE_ONCE_ITEM));
@@ -149,13 +151,50 @@ export function registerShopSocialHandlers() {
     }
     return makeMainResponse(MAIN_CMD.PANELMISSION_SHOWEDEVENT, { clear_date: pm?.clear_date ?? -1 });
   });
-  registerMain(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, async () => {
-    // No reward can be issued safely until the original reward definition is
-    // available to the server. In particular, never persist a false receipt.
+  registerMain(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, async ({ store, params, uid, config }) => {
+    const pmid = extractIntParam(params, "panel_mission_id", -1);
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const pm = ud.panel_missions?.find((entry) => entry.id === pmid);
+    if (!pm?.all_cleared) {
+      return makeMainResponse(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, null, RESPONSE_ERROR_OTHERS);
+    }
+    if (pm.received_reward) {
+      return makeMainResponse(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, {
+        reward: "[]",
+        new_panel_mission_ids: "[]",
+        set_panel_mission_id: pmid === 101 ? 102 : pmid,
+      });
+    }
+    pm.received_reward = true;
+    // _sendShowedEventSceneAPI normally precedes the automatic claim. Also
+    // record the completed panel's date on a valid claim if requests race.
+    if (pm.clear_date < 0) pm.clear_date = gameServerTime();
+    const unlockedPanelId = pmid === 101 ? 102 : -1;
+    const newPanelIds = [];
+    if (unlockedPanelId > 0) {
+      if (!ud.panel_missions.some((entry) => entry.id === unlockedPanelId)) {
+        ud.panel_missions.push({
+          id: unlockedPanelId,
+          missions: PANEL_102_MISSION_IDS.map((id) => ({
+            id,
+            progress: 0,
+            cleared: false,
+            set_piece: false,
+          })),
+          all_cleared: false,
+          clear_date: -1,
+          received_reward: false,
+          prev_mid_list: [pmid],
+        });
+        newPanelIds.push(unlockedPanelId);
+      }
+      for (const room of ud.room_edits ?? []) room.panel_mission_id = unlockedPanelId;
+    }
+    await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, {
       reward: "[]",
-      new_panel_mission_ids: "[]",
-      set_panel_mission_id: -1,
+      new_panel_mission_ids: JSON.stringify(newPanelIds),
+      set_panel_mission_id: unlockedPanelId,
     });
   });
 

@@ -2,7 +2,7 @@
  * Costumes, Work, Production, Furniture Layout, and Room Character handlers.
  */
 
-import { FIRST_COSTUME_IDS, MAIN_CMD, RESPONSE_INCOMPLETE } from "../constants.js";
+import { FIRST_COSTUME_IDS, MAIN_CMD, RESPONSE_ERROR_OTHERS, RESPONSE_INCOMPLETE } from "../constants.js";
 import {
   addGm,
   allocUid,
@@ -330,7 +330,55 @@ export function registerGameplayHandlers() {
   registerMain(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE, async () =>
     makeMainResponse(MAIN_CMD.PRODUCT_LEVELUP_COMPLETE),
   );
-  registerMain(MAIN_CMD.PRODUCT_SHORTEN, async () => makeMainResponse(MAIN_CMD.PRODUCT_SHORTEN));
+  registerMain(MAIN_CMD.PRODUCT_SHORTEN, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const producerUid = extractIntParam(params, "uid", -1);
+    const product = findFurniture(ud, producerUid)?.product;
+    const now = gameServerTime();
+    const validProduct =
+      product?.type === 1 &&
+      product.state === 2 &&
+      Number.isFinite(Number(product.start_time)) &&
+      Number.isFinite(Number(product.product_time)) &&
+      Number(product.product_time) > 0;
+    if (!validProduct) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_SHORTEN, null, RESPONSE_ERROR_OTHERS);
+    }
+    const remaining = validProduct
+      ? Math.max(0, Number(product.start_time) + Number(product.product_time) - now)
+      : 0;
+    const rule = await store.getConfig("game_rule");
+    const secondsPerRm = Number(rule?.shorten_product_per_sec ?? 180);
+    const cost = remaining > 0 && Number.isFinite(secondsPerRm) && secondsPerRm > 0
+      ? Math.floor(remaining / secondsPerRm) + 1
+      : 0;
+    const freeRm = Number(ud.freerm ?? 0);
+    const paidRm = Number(ud.rmoney ?? 0);
+
+    if (
+      remaining <= 0 ||
+      !Number.isSafeInteger(cost) ||
+      !Number.isSafeInteger(freeRm) ||
+      !Number.isSafeInteger(paidRm) ||
+      freeRm < 0 ||
+      paidRm < 0 ||
+      freeRm + paidRm < cost
+    ) {
+      return makeMainResponse(MAIN_CMD.PRODUCT_SHORTEN, null, RESPONSE_ERROR_OTHERS);
+    }
+    const fromFree = Math.min(freeRm, cost);
+    ud.freerm = freeRm - fromFree;
+    ud.rmoney = paidRm - (cost - fromFree);
+    // The game rule charges against the whole remaining duration; move the
+    // start timestamp back by exactly that duration, preserving product data.
+    product.start_time -= remaining;
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.PRODUCT_SHORTEN, {
+      uid: producerUid,
+      rmoney: Math.trunc(Number(ud.rmoney ?? 0)),
+      freerm: Math.trunc(Number(ud.freerm ?? 0)),
+    });
+  });
 
   registerMain(MAIN_CMD.PRODUCT_CANCEL, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });

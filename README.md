@@ -81,3 +81,21 @@ Squirrel configuration is not loaded by this service). They are deliberately
 not guessed: unknown costume/action selections are rejected and unverified
 reward distributions are not synthesized. This is a compatibility boundary,
 not a claim that the client configuration has only these actions.
+# Production shortening
+
+Production shortening is served on protocol command `PRODUCT_SHORTEN` **1255**:
+`GameSession.shortenProduct` sends a producer `uid` to that command. Command
+1252 is `PRODUCT_COMPLETE`, so it is intentionally not reused. The shortening
+tariff is `floor(remaining_seconds / shorten_product_per_sec) + 1` (zero when
+there is no remaining time). At an exact multiple, including exactly 180 seconds
+with the default divisor, the formula still adds 1 RM. The default divisor is
+180 seconds per RM, as in
+`GameRuleSetting.calcShortenRMProduct`. Free RM is spent before paid RM, and
+the production's start timestamp is moved back by exactly its remaining time.
+
+Reward delivery is not included in shortening. The shipped production reward
+states and possible happiness/tap rewards depend on `FurnitureProductData`,
+tap callbacks, and furniture-happiness configuration; the available server
+extracts do not establish a complete reward table or exact payout. In
+particular, an empty `furniture_item_productions` listing is not evidence that
+the reward is empty. Production completion reward emulation remains a gap.

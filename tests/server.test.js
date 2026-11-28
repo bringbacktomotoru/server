@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleRequest } from "../src/app.js";
+import { gameServerTime } from "../src/domain/userData.js";
 import {
   ENTRANCE_CMD,
   MAIN_CMD,
+  RESPONSE_ERROR_OTHERS,
   RESPONSE_INVALID_REQUEST,
   RESPONSE_NOT_ALLOWED,
   RESPONSE_SESSION_CLOSED,
@@ -477,7 +479,7 @@ describe("Tomoserver E2E protocol & handlers", () => {
     for (const cmd of allCmds) {
       const r = await postEnc(store, env, "/app_kitty/main", { sid, cmd, params: {}, seq: 1 });
       expect(r.ret, `unexpected ret for command ${cmd}`).toBe(
-        [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE].includes(cmd) ||
+        [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN].includes(cmd) ||
           [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE].includes(cmd)
           ? -1
           : RESPONSE_SUCCEED,
@@ -699,6 +701,100 @@ describe("Tomoserver E2E protocol & handlers", () => {
     });
     expect(completed.reward).toEqual([]);
     expect((await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.state).toBe(3);
+  });
+
+  it("charges floor(time / step) + 1 at the exact 180-second boundary and rejects repeats", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-28T12:30:00Z"));
+    try {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-shorten",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_START,
+      params: { uid: 1, costumeIds: [109001], roomIndex: 0 },
+      seq: 1,
+    });
+    const before = await store.getPlayer("production-shorten");
+    const product = before.furnitures.find((f) => f.uid === 1).product;
+    product.start_time = gameServerTime();
+    product.product_time = 180;
+    before.freerm = 1;
+    before.rmoney = 2;
+    await store.savePlayer("production-shorten", before);
+
+    const response = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 2,
+    });
+    expect(response.ret).toBe(RESPONSE_SUCCEED);
+    const saved = await store.getPlayer("production-shorten");
+    expect(saved.freerm).toBe(0);
+    expect(saved.rmoney).toBe(1);
+    expect(saved.furnitures.find((f) => f.uid === 1).product.start_time).toBe(gameServerTime() - 180);
+    expect(saved.furnitures.find((f) => f.uid === 1).product.reward_states).toEqual([0, 1, 2, 3]);
+
+    const repeated = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 3,
+    });
+    expect(repeated.ret).toBe(RESPONSE_ERROR_OTHERS);
+    const afterRepeat = await store.getPlayer("production-shorten");
+    expect(afterRepeat.freerm).toBe(0);
+    expect(afterRepeat.rmoney).toBe(1);
+    expect(afterRepeat.furnitures.find((f) => f.uid === 1).product.start_time).toBe(gameServerTime() - 180);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects unaffordable and missing-producer shortening without mutating state", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-shorten-invalid",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_START,
+      params: { uid: 1, costumeIds: [109001], roomIndex: 0 }, seq: 1,
+    });
+    const before = await store.getPlayer("production-shorten-invalid");
+    before.furnitures.find((f) => f.uid === 1).product.start_time = gameServerTime();
+    before.furnitures.find((f) => f.uid === 1).product.product_time = 181;
+    before.freerm = 0;
+    before.rmoney = 0;
+    await store.savePlayer("production-shorten-invalid", before);
+
+    const unaffordable = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 2,
+    });
+    expect(unaffordable.ret).toBe(RESPONSE_ERROR_OTHERS);
+    const after = await store.getPlayer("production-shorten-invalid");
+    expect(after.freerm).toBe(0);
+    expect(after.rmoney).toBe(0);
+    expect(after.furnitures.find((f) => f.uid === 1).product.start_time).toBe(
+      before.furnitures.find((f) => f.uid === 1).product.start_time,
+    );
+
+    const missing = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 99999 }, seq: 3,
+    });
+    expect(missing.ret).toBe(RESPONSE_ERROR_OTHERS);
+    expect((await store.getPlayer("production-shorten-invalid")).furnitures.find((f) => f.uid === 1).product.start_time)
+      .toBe(before.furnitures.find((f) => f.uid === 1).product.start_time);
+
+    const completed = await store.getPlayer("production-shorten-invalid");
+    completed.furnitures.find((f) => f.uid === 1).product.state = 3;
+    await store.savePlayer("production-shorten-invalid", completed);
+    const finished = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 4,
+    });
+    expect(finished.ret).toBe(RESPONSE_ERROR_OTHERS);
   });
 
   it("enforces fail-closed security controls against abuse and injection", async () => {

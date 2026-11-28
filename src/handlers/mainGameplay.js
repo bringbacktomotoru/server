@@ -541,18 +541,148 @@ export function registerGameplayHandlers() {
   });
 
   // ---- Room Characters ----
-  registerMain(MAIN_CMD.ADD_ROOM_CHARA, async () =>
-    makeMainResponse(MAIN_CMD.ADD_ROOM_CHARA, { recover_health: 0 }),
-  );
+  const roomSlotAt = (ud, index) =>
+    Array.isArray(ud.room_slots) && Number.isInteger(index) && index >= 0 && index < ud.room_slots.length
+      ? ud.room_slots[index]
+      : null;
+  const costumeId = (value) => {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  };
+  const roomArgs = (params) =>
+    Array.isArray(params) && params.length === 2
+      ? { id: costumeId(params[0]), index: Number(params[1]) }
+      : null;
+  const defaultCostumes = Object.freeze({
+    1: 109001, 2: 108002, 101: 111101, 102: 101102, 3: 108003, 103: 106103,
+    4: 101004, 104: 102104, 105: 112105, 107: 109107, 7: 108007,
+  });
+  const roomResidents = Object.freeze({
+    1: { allowed: [1, 2], conditions: { 2: 8 } },
+    2: { allowed: [2, 1, 102], conditions: { 1: 1, 102: 2 } },
+    3: { allowed: [102, 101, 105], conditions: { 105: 3 } },
+    4: { allowed: [1, 2, 101], conditions: { 2: 4, 101: 4 } },
+    5: { allowed: [2, 102, 105, 1, 101], conditions: { 105: 5, 1: 6, 101: 7 } },
+  });
+  const conditionEvents = { 1: 201, 2: 202, 3: 301, 4: 401, 5: 501, 6: 502, 7: 503, 8: 102 };
+  const conditionComplete = (ud, conditionId) =>
+    (ud.panel_missions ?? []).some(
+      (mission) =>
+        Number(mission.id) === conditionEvents[conditionId] &&
+        Number(mission.clear_date ?? -1) >= 0,
+    );
+  const roomSettingFor = (ud, slot) => {
+    const roomEdit = ud.room_edits?.find((entry) => Number(entry.uid) === Number(slot.room_uid));
+    return roomResidents[Number(roomEdit?.room_id ?? slot.room_uid)] ?? null;
+  };
+  const hasRoomCapacity = (ud, slot, resultingCount) => {
+    // room_parameters.conf presets 0–2 grant ten resident slots at every level.
+    return roomSettingFor(ud, slot) !== null && resultingCount <= 10;
+  };
+  const ownsCostume = (ud, id) => ud.costumes?.some((costume) => Number(costume.id) === id);
+  const charaIsEligible = (ud, slot, charaId) => {
+    const setting = roomSettingFor(ud, slot);
+    if (!setting?.allowed.includes(charaId)) return false;
+    const conditionId = setting.conditions[charaId];
+    return conditionId === undefined || conditionComplete(ud, conditionId);
+  };
+  const duplicateChara = (ids) => {
+    const charas = ids.map((id) => WORK_CHARACTERS[id]);
+    return charas.some((chara, index) => chara === undefined || charas.indexOf(chara) !== index);
+  };
 
-  registerMain(MAIN_CMD.REMOVE_ROOM_CHARA, async () =>
-    makeMainResponse(MAIN_CMD.REMOVE_ROOM_CHARA, { closet_time: gameServerTime() }),
-  );
+  registerMain(MAIN_CMD.ADD_ROOM_CHARA, async ({ store, uid, params, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    let slot, ids;
+    if (params && !Array.isArray(params) && typeof params === "object") {
+      const index = Number(params.room_index);
+      slot = roomSlotAt(ud, index);
+      ids = Array.isArray(params.chara_ids)
+        ? params.chara_ids.map((id) => defaultCostumes[Number(id)]).filter(Boolean)
+        : [];
+      const charaIds = Array.isArray(params.chara_ids) ? params.chara_ids.map(Number) : [];
+      if (
+        !slot || ids.length !== charaIds.length ||
+        charaIds.some((charaId) => !charaIsEligible(ud, slot, charaId)) ||
+        duplicateChara([...(slot.reside_charas ?? []), ...ids])
+      ) {
+        return makeMainResponse(MAIN_CMD.ADD_ROOM_CHARA, { recover_health: 0 }, RESPONSE_ERROR_OTHERS);
+      }
+    } else {
+      const args = roomArgs(params);
+      slot = roomSlotAt(ud, args?.index);
+      ids = args?.id ? [args.id] : [];
+    }
+    const isAuto = params && !Array.isArray(params) && typeof params === "object";
+    const existing = slot?.reside_charas ?? [];
+    if (
+      !slot || !ids.length ||
+      (!isAuto && (!ownsCostume(ud, ids[0]) || duplicateChara([...existing, ...ids]))) ||
+      !hasRoomCapacity(ud, slot, existing.length + ids.filter((id) => !existing.includes(id)).length)
+    ) {
+      return makeMainResponse(MAIN_CMD.ADD_ROOM_CHARA, { recover_health: 0 }, RESPONSE_ERROR_OTHERS);
+    }
+    const residents = existing;
+    for (const id of ids) {
+      if (!residents.includes(id)) residents.push(id);
+      ensureCostume(ud, id);
+      const costume = ud.costumes.find((item) => Number(item.id) === id);
+      costume.closet_time = -1;
+    }
+    slot.reside_charas = residents;
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.ADD_ROOM_CHARA, { recover_health: 0 });
+  });
 
-  registerMain(MAIN_CMD.CHANGE_ROOM_CHARA, async () =>
-    makeMainResponse(MAIN_CMD.CHANGE_ROOM_CHARA, {
-      closet_time: gameServerTime(),
-      recover_health: "[0,0]",
-    }),
-  );
+  registerMain(MAIN_CMD.REMOVE_ROOM_CHARA, async ({ store, uid, params, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const args = roomArgs(params);
+    const slot = roomSlotAt(ud, args?.index);
+    if (!slot || !args?.id || !(slot.reside_charas ?? []).includes(args.id)) {
+      return makeMainResponse(MAIN_CMD.REMOVE_ROOM_CHARA, { closet_time: gameServerTime() }, RESPONSE_ERROR_OTHERS);
+    }
+    const closetTime = gameServerTime();
+    slot.reside_charas = slot.reside_charas.filter((id) => id !== args.id);
+    const costume = ud.costumes?.find((item) => Number(item.id) === args.id);
+    if (costume) costume.closet_time = closetTime;
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.REMOVE_ROOM_CHARA, { closet_time: closetTime });
+  });
+
+  registerMain(MAIN_CMD.CHANGE_ROOM_CHARA, async ({ store, uid, params, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    if (!Array.isArray(params) || params.length !== 3 || !Array.isArray(params[0]) || !Array.isArray(params[1])) {
+      return makeMainResponse(MAIN_CMD.CHANGE_ROOM_CHARA, { closet_time: gameServerTime(), recover_health: "[]" }, RESPONSE_ERROR_OTHERS);
+    }
+    const removed = params[0].map(costumeId);
+    const added = params[1].map(costumeId);
+    const index = Number(params[2]);
+    const slot = roomSlotAt(ud, index);
+    const residents = slot?.reside_charas ?? [];
+    const remaining = residents.filter((id) => !removed.includes(id));
+    if (!slot || removed.some((id) => !id) || added.some((id) => !id) ||
+      new Set(removed).size !== removed.length || new Set(added).size !== added.length ||
+      removed.some((id) => !residents.includes(id)) ||
+      added.some((id) => residents.includes(id) && !removed.includes(id)) ||
+      added.some((id) => !ownsCostume(ud, id)) ||
+      duplicateChara([...remaining, ...added]) ||
+      !hasRoomCapacity(ud, slot, remaining.length + added.length)) {
+      return makeMainResponse(MAIN_CMD.CHANGE_ROOM_CHARA, { closet_time: gameServerTime(), recover_health: "[]" }, RESPONSE_ERROR_OTHERS);
+    }
+    const closetTime = gameServerTime();
+    for (const id of removed) {
+      const costume = ud.costumes?.find((item) => Number(item.id) === id);
+      if (costume) costume.closet_time = closetTime;
+    }
+    slot.reside_charas = remaining.concat(added);
+    for (const id of added) {
+      ensureCostume(ud, id);
+      ud.costumes.find((item) => Number(item.id) === id).closet_time = -1;
+    }
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.CHANGE_ROOM_CHARA, {
+      closet_time: closetTime,
+      recover_health: JSON.stringify(added.map(() => 0)),
+    });
+  });
 }

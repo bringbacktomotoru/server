@@ -485,7 +485,8 @@ describe("Tomoserver E2E protocol & handlers", () => {
       expect(r.ret, `unexpected ret for command ${cmd}`).toBe(
         [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN,
           MAIN_CMD.PANELMISSION_RECEIVE_REWARD].includes(cmd) ||
-          [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE].includes(cmd)
+          [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE, MAIN_CMD.ADD_ROOM_CHARA,
+            MAIN_CMD.REMOVE_ROOM_CHARA, MAIN_CMD.CHANGE_ROOM_CHARA].includes(cmd)
           ? -1
           : RESPONSE_SUCCEED,
       );

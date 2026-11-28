@@ -10,7 +10,7 @@ import {
   gameServerTime,
   loadOrCreateUser,
 } from "../domain/userData.js";
-import { makeMainResponse } from "./mainSession.js";
+import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
 import { SHOP_SETTINGS } from "../domain/shopCatalog.js";
 import { FURNITURE_SETTINGS } from "../domain/furnitureCatalog.js";

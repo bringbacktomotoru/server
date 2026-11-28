@@ -2,7 +2,7 @@
  * Items, Happiness, Panel Missions, Replies, Ad Video, Shop, Rooms, Gacha, IAP, Mail, Motions & Capture handlers.
  */
 
-import { FIRST_COSTUME_IDS, MAIN_CMD } from "../constants.js";
+import { FIRST_COSTUME_IDS, MAIN_CMD, RESPONSE_ERROR_OTHERS } from "../constants.js";
 import {
   addGm,
   allocUid,
@@ -10,8 +10,20 @@ import {
   gameServerTime,
   loadOrCreateUser,
 } from "../domain/userData.js";
-import { extractIntParam, makeMainResponse } from "./mainSession.js";
+import { makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
+import { SHOP_SETTINGS } from "../domain/shopCatalog.js";
+import { FURNITURE_SETTINGS } from "../domain/furnitureCatalog.js";
+
+function paramInt(params, key, fallback = -1) {
+  const value = Array.isArray(params)
+    ? params[0]
+    : params && typeof params === "object"
+      ? params[key]
+      : params;
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : fallback;
+}
 
 function rollGachaReward(ud) {
   const buf = new Uint32Array(1);
@@ -192,13 +204,16 @@ export function registerShopSocialHandlers() {
 
   // ---- Shop, Rooms & Gacha ----
   registerMain(MAIN_CMD.SELL_FURNITURE, async ({ store, params, uid, config }) => {
-    const targetUid = extractIntParam(params, "uid", -1);
-    if (targetUid >= 0) {
-      const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-      ud.furnitures = (ud.furnitures ?? []).filter((f) => f.uid !== targetUid);
-      addGm(ud, 100);
-      await store.savePlayer(uid, ud);
+    const targetUid = paramInt(params, "uid");
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const item = (ud.furnitures ?? []).find((f) => Number(f.uid) === targetUid);
+    const furnitureSetting = item && FURNITURE_SETTINGS[String(item.furniture_id)];
+    if (!item || !furnitureSetting?.sell_enable) {
+      return makeMainResponse(MAIN_CMD.SELL_FURNITURE, null, RESPONSE_ERROR_OTHERS);
     }
+    ud.furnitures = ud.furnitures.filter((f) => Number(f.uid) !== targetUid);
+    addGm(ud, furnitureSetting.sell_price);
+    await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.SELL_FURNITURE);
   });
 
@@ -206,23 +221,36 @@ export function registerShopSocialHandlers() {
 
   registerMain(MAIN_CMD.SHOP_BUY, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const shopId = paramInt(params, "shop_id");
+    const setting = SHOP_SETTINGS[shopId];
+    const reject = () =>
+      makeMainResponse(MAIN_CMD.SHOP_BUY, { reward0: null, reward1: null }, RESPONSE_ERROR_OTHERS);
+    if (!setting || setting.price_type === 2) return reject();
+    const price = Number(setting.price ?? 0);
+    if (!Number.isSafeInteger(price) || price < 0 || Number(ud.gmoney ?? 0) < price) return reject();
+    if (setting.limit >= 0 && Number(ud.purchase_records?.[shopId] ?? 0) >= setting.limit) return reject();
+    if (setting.type === 2 && (ud.costumes ?? []).some((c) => Number(c.id) === setting.item_id)) return reject();
+    // Only apply reward kinds for which the persisted UserData model has a verified
+    // representation. Never charge for unsupported historical reward kinds.
+    const itemType = ({ 1: 5, 2: 4, 6: 9 })[setting.type];
+    if (!itemType) return reject(); // ROOM/RM reward contracts need missing legacy state/data.
+    const character = setting.type === 6
+      ? (ud.characters ?? []).find((c) => Number(c.id) === Number(setting.target_id))
+      : null;
+    if (setting.type === 6 && (!character || !Array.isArray(character.motions))) return reject();
+    addGm(ud, -price);
     const rewardUid = allocUid(ud);
-    if (params && typeof params === "object" && !Array.isArray(params)) {
-      const rawShopId = params.shop_id ?? params.id;
-      const shopIdInt = Math.trunc(Number(rawShopId));
-      if (Number.isFinite(shopIdInt) && shopIdInt >= 0) {
-        if (!ud.purchase_records || typeof ud.purchase_records !== "object") {
-          ud.purchase_records = {};
-        }
-        const key = String(shopIdInt);
-        if (key in ud.purchase_records || Object.keys(ud.purchase_records).length < 1000) {
-          ud.purchase_records[key] = Math.trunc(Number(ud.purchase_records[key] ?? 0)) + 1;
-        }
-      }
-    }
+    if (setting.type === 1) {
+      if (!Array.isArray(ud.furnitures)) ud.furnitures = [];
+      ud.furnitures.push({ furniture_id: setting.item_id, uid: rewardUid, exp: 0, level: 1, current_view_index: 0, product_type: 0, room_id: setting.room_id > 0 ? setting.room_id : 1 });
+    } else if (setting.type === 2) ensureCostume(ud, setting.item_id);
+    else if (setting.type === 5) ud.items = { ...(ud.items ?? {}), [setting.item_id]: Number(ud.items?.[setting.item_id] ?? 0) + Number(setting.amount ?? 1) };
+    else if (setting.type === 6 && !character.motions.includes(setting.item_id)) character.motions.push(setting.item_id);
+    if (!ud.purchase_records || typeof ud.purchase_records !== "object") ud.purchase_records = {};
+    ud.purchase_records[String(shopId)] = Number(ud.purchase_records[String(shopId)] ?? 0) + 1;
     await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.SHOP_BUY, {
-      reward0: JSON.stringify([rewardUid, 1, 109001, 1, 0]),
+      reward0: JSON.stringify([rewardUid, itemType, setting.item_id, setting.amount ?? 1, setting.target_id ?? 0, 1]),
       reward1: null,
     });
   });

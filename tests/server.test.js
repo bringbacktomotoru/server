@@ -465,7 +465,11 @@ describe("Tomoserver E2E protocol & handlers", () => {
 
     for (const cmd of allCmds) {
       const r = await postEnc(store, env, "/app_kitty/main", { sid, cmd, params: {}, seq: 1 });
-      expect(r.ret).toBe(RESPONSE_SUCCEED);
+      if ([MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE].includes(cmd)) {
+        expect(r.ret).not.toBe(RESPONSE_SUCCEED);
+      } else {
+        expect(r.ret).toBe(RESPONSE_SUCCEED);
+      }
       expect(r.cmd).toBe(cmd);
     }
   });
@@ -520,6 +524,67 @@ describe("Tomoserver E2E protocol & handlers", () => {
     });
     expect(replay.reward_index).toBe(-1);
     expect((await store.getPlayer("work-player")).furnitures.filter((f) => [7001, 6903, 7105].includes(f.furniture_id))).toHaveLength(1);
+  });
+
+  it("applies catalog shop purchases and rejects unaffordable or limited buys without charging", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "shop-contract",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const buy = async (shop_id) => postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.SHOP_BUY, params: { shop_id }, seq: 1,
+    });
+
+    const before = await store.getPlayer("shop-contract");
+    const purchased = await buy(1); // furniture 10806, price 150 GM
+    expect(purchased.ret).toBe(RESPONSE_SUCCEED);
+    expect(JSON.parse(purchased.reward0).slice(1, 4)).toEqual([5, 10806, 1]);
+    let saved = await store.getPlayer("shop-contract");
+    expect(saved.gmoney).toBe(before.gmoney - 150);
+    expect(saved.furnitures.some((f) => f.furniture_id === 10806)).toBe(true);
+
+    const cash = await buy(1410); // cash-only costume
+    expect(cash.ret).not.toBe(RESPONSE_SUCCEED);
+    expect((await store.getPlayer("shop-contract")).gmoney).toBe(saved.gmoney);
+
+    // Set up the exact catalog-limited item at the cap.
+    saved.purchase_records["1000"] = 1;
+    await store.savePlayer("shop-contract", saved);
+    const limited = await buy(1000);
+    expect(limited.ret).not.toBe(RESPONSE_SUCCEED);
+    expect((await store.getPlayer("shop-contract")).gmoney).toBe(saved.gmoney);
+
+    saved.gmoney = 100;
+    await store.savePlayer("shop-contract", saved);
+    const unaffordable = await buy(1);
+    expect(unaffordable.ret).not.toBe(RESPONSE_SUCCEED);
+    expect((await store.getPlayer("shop-contract")).gmoney).toBe(100);
+  });
+
+  it("sells only catalog-enabled furniture for its configured sell price", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "sell-contract",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const before = await store.getPlayer("sell-contract");
+    const response = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.SELL_FURNITURE, params: 1, seq: 1,
+    });
+    expect(response.ret).toBe(RESPONSE_SUCCEED);
+    const saved = await store.getPlayer("sell-contract");
+    expect(saved.furnitures.some((f) => f.uid === 1)).toBe(false);
+    expect(saved.gmoney - before.gmoney).toBe(3); // furnitures.conf: 8401 sell_price
+
+    const rejected = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.SELL_FURNITURE, params: 999999, seq: 1,
+    });
+    expect(rejected.ret).not.toBe(RESPONSE_SUCCEED);
   });
 
   it("enforces fail-closed security controls against abuse and injection", async () => {

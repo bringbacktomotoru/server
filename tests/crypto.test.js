@@ -17,9 +17,13 @@ const configuredToolsDir = process.env.TOMOTORU_TOOLS_DIR || process.env.TOMOTOR
 const toolsRoot = configuredToolsDir
   ? path.resolve(configuredToolsDir)
   : path.resolve(__dirname, "../../tools");
-const pythonBin = path.join(toolsRoot, ".venv", "bin", "python");
-const hasGameCodec = fs.existsSync(pythonBin) &&
-  fs.existsSync(path.join(toolsRoot, "tests", "sakana_wire.py"));
+const pythonBin = process.env.TOMOTORU_PYTHON || path.join(
+  toolsRoot,
+  ".venv",
+  process.platform === "win32" ? "Scripts" : "bin",
+  process.platform === "win32" ? "python.exe" : "python",
+);
+const hasGameCodec = fs.existsSync(path.join(toolsRoot, "tests", "sakana_wire.py"));
 
 describe("BlowfishECB & SakanaGL wire protocol", () => {
   it("matches standard Blowfish ECB test vector", () => {
@@ -91,7 +95,11 @@ print(json.dumps({
     const out = execFileSync(
       pythonBin,
       ["-c", pyScript, JSON.stringify({ cases, js_encrypted: jsEncrypted })],
-      { cwd: toolsRoot, encoding: "utf-8" },
+      {
+        cwd: toolsRoot,
+        encoding: "utf-8",
+        env: { ...process.env, PYTHONUTF8: "1" },
+      },
     );
     const res = JSON.parse(out);
 

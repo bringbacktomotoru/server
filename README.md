@@ -53,7 +53,13 @@ npm test
 
 For local HTTP checks and notes on the end-to-end smoke test, see the [wiki's verification guide](https://github.com/bringbacktomotoru/server/wiki/Local-Setup#verify-an-instance).
 
-To include the optional Python protocol comparison, install the dev dependencies in a sibling `tools` checkout. For a different checkout path, run `TOMOTORU_TOOLS_DIR=/path/to/tools npm test`.
+The CI test job also checks JavaScript/Python wire-protocol compatibility against `bringbacktomotoru/tools` (`main`). To run that comparison locally, install the `pycryptodome` Python package and set `TOMOTORU_TOOLS_DIR` to a tools checkout; optionally set `TOMOTORU_PYTHON` to the Python executable. Without the fixture checkout, the compatibility test is skipped.
+
+### Triggering builds
+
+After CI succeeds for a push to `main`, this repository sends a `repository_dispatch` event of type `upstream-changed` to [`bringbacktomotoru/builds`](https://github.com/bringbacktomotoru/builds). Its payload contains `repo` (the source repository) and `sha` (the pushed commit).
+
+Configure the `BUILDS_DISPATCH_TOKEN` Actions secret in this repository with a fine-grained personal access token authorized for `bringbacktomotoru/builds`, with **Contents: read and write** permission. The token is only used by the post-CI dispatch job; pull requests do not trigger dispatches.
 
 ## Project links
 

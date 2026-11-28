@@ -62,6 +62,37 @@ function hasFurniturePlaced(ud, furnitureId) {
   );
 }
 
+function roomTapHappiness(ud) {
+  const counts = new Map();
+  // The pool-happiness wire payload has no room id. Match the client's
+  // current-room behavior using the first persisted room, rather than
+  // aggregating furniture from rooms the client is not currently viewing.
+  const room = ud.room_edits?.[0];
+  const roomId = Number(room?.room_id ?? room?.uid);
+  const seenUids = new Set();
+  for (const furniture of ud.furnitures ?? []) {
+    const furnitureUid = Number(furniture.uid);
+    if (
+      Number(furniture.room_id ?? furniture.room_idx) !== roomId ||
+      !Number.isSafeInteger(furnitureUid) ||
+      seenUids.has(furnitureUid)
+    ) continue;
+    seenUids.add(furnitureUid);
+    const furnitureId = Number(furniture.furniture_id);
+    if (!Number.isSafeInteger(furnitureId)) continue;
+    counts.set(furnitureId, (counts.get(furnitureId) ?? 0) + 1);
+  }
+  let total = 0; // game_rule.conf: initial_tap_gm = 0
+  for (const [furnitureId, amount] of counts) {
+    // FurnitureSetting.calcTapGM: base defaults to 5; shipped configuration
+    // explicitly overrides it to 0 for furniture 100004. Rates are [1, 1.6,
+    // 1.8], with the last rate reused for amounts above three.
+    const baseTapGm = furnitureId === 100004 ? 0 : 5;
+    total += Math.trunc(baseTapGm * [1, 1.6, 1.8][Math.min(amount, 3) - 1]);
+  }
+  return total;
+}
+
 const PANEL_102_MISSION_IDS = [110, 120, 130, 140, 150, 160, 170, 180, 190];
 
 export function registerShopSocialHandlers() {
@@ -85,10 +116,40 @@ export function registerShopSocialHandlers() {
     });
   });
 
-  registerMain(MAIN_CMD.ADD_POOL_HAPINESS, async ({ store, uid, config }) => {
+  registerMain(MAIN_CMD.ADD_POOL_HAPINESS, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    addGm(ud, 50);
-    await store.savePlayer(uid, ud);
+    // GameSession.sendPoolHapiness sends parallel furniture_uids/tap_nums
+    // arrays. ProductionManager uses uid -1 for room-furniture taps; the
+    // client pays addFurnitureTapHapinessRate() GM for those taps locally.
+    // Mirror that rule server-side so the authoritative balance is persisted.
+    const furnitureUids = Array.isArray(params?.furniture_uids) ? params.furniture_uids : [];
+    const tapNums = Array.isArray(params?.tap_nums) ? params.tap_nums : [];
+    const roomTapCount = Math.min(furnitureUids.length, tapNums.length, 50) > 0
+      ? furnitureUids.slice(0, 50).reduce((total, rawUid, index) => {
+          const taps = Number(tapNums[index]);
+          return Number(rawUid) === -1 && Number.isSafeInteger(taps) && taps > 0
+            ? total + taps
+            : total;
+        }, 0)
+      : 0;
+    if (roomTapCount > 0 && Number.isSafeInteger(roomTapCount)) {
+      const tapHappiness = roomTapHappiness(ud);
+      const rewardPerTap = Math.max(1, Math.trunc(tapHappiness / 10));
+      const payout = roomTapCount * rewardPerTap;
+      const balance = Number(ud.gmoney);
+      const roomBalance = Number(ud.room_edits?.[0]?.gmoney);
+      if (
+        Number.isSafeInteger(payout) &&
+        Number.isSafeInteger(balance) &&
+        balance >= 0 &&
+        Number.isSafeInteger(balance + payout) &&
+        (!ud.room_edits?.length ||
+          (Number.isSafeInteger(roomBalance) && roomBalance >= 0 && Number.isSafeInteger(roomBalance + payout)))
+      ) {
+        addGm(ud, payout);
+        await store.savePlayer(uid, ud);
+      }
+    }
     return makeMainResponse(MAIN_CMD.ADD_POOL_HAPINESS);
   });
 

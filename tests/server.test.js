@@ -686,13 +686,16 @@ describe("Tomoserver E2E protocol & handlers", () => {
       params: { uids: [1], new_reward_states: [1] },
       seq: 4,
     });
-    await postEnc(store, env, "/app_kitty/main", {
+    const beforeProductTap = await store.getPlayer("production-player");
+    const productTap = await postEnc(store, env, "/app_kitty/main", {
       sid,
       cmd: MAIN_CMD.PRODUCT_TAP,
       params: { uid: 1 },
       seq: 5,
     });
+    expect(productTap).toMatchObject({ add_gm: 0, bonus_hapiness: 0, bonus_recover_time: -1 });
     const saved = await store.getPlayer("production-player");
+    expect(saved.gmoney).toBe(beforeProductTap.gmoney);
     expect(saved.furnitures.find((f) => f.uid === 1).product.tapped_num).toBe(1);
 
     const product = saved.furnitures.find((f) => f.uid === 1).product;
@@ -706,6 +709,69 @@ describe("Tomoserver E2E protocol & handlers", () => {
     });
     expect(completed.reward).toEqual([]);
     expect((await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.state).toBe(3);
+  });
+
+  it("uses the first saved room amount for pool GM, matching FurnitureAmountData", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-pool",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const before = await store.getPlayer("production-pool");
+    // Java UserData.load / FurnitureAmountData parity fixture:
+    // room 1 inventory has three each of 8401, 1703, and 8402; only the
+    // first two are placed in layouts. 100004 is the explicit base_tap_gm=0
+    // override. Room 2 has three 1704s and must not affect room 1's payout.
+    before.furnitures.push(
+      { furniture_id: 8401, uid: 3, room_id: 1 },
+      { furniture_id: 1703, uid: 4, room_id: 1 },
+      { furniture_id: 8401, uid: 12, room_id: 1 },
+      { furniture_id: 1703, uid: 13, room_id: 1 },
+      { furniture_id: 8402, uid: 5, room_id: 1 },
+      { furniture_id: 8402, uid: 6, room_id: 1 },
+      { furniture_id: 8402, uid: 7, room_id: 1 },
+      { furniture_id: 100004, uid: 8, room_id: 1 },
+      { furniture_id: 1704, uid: 9, room_id: 2 },
+      { furniture_id: 1704, uid: 10, room_id: 2 },
+      { furniture_id: 1704, uid: 11, room_id: 2 },
+    );
+    before.room_edits.push({
+      uid: 2,
+      room_id: 2,
+      layouts: [],
+      gmoney: 0,
+    });
+    await store.savePlayer("production-pool", before);
+
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.ADD_POOL_HAPINESS,
+      params: { furniture_uids: [-1], tap_nums: [3] },
+      seq: 1,
+    });
+    // Three furniture IDs contribute 9 each => int(27 / 10) = 2 GM/tap.
+    // Layout-only calculation would pay 2; summing rooms would pay 9.
+    expect((await store.getPlayer("production-pool")).gmoney).toBe(before.gmoney + 6);
+  });
+
+  it("does not credit PRODUCT_TAP without a documented payout", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-tap-fallback",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const before = await store.getPlayer("production-tap-fallback");
+    const result = await postEnc(store, env, "/app_kitty/main", {
+      sid: auth.sessionId,
+      cmd: MAIN_CMD.PRODUCT_TAP,
+      params: { uid: 1 },
+      seq: 1,
+    });
+    expect(result).toMatchObject({ add_gm: 0, bonus_hapiness: 0, bonus_recover_time: -1 });
+    expect((await store.getPlayer("production-tap-fallback")).gmoney).toBe(before.gmoney);
   });
 
   it("charges floor(time / step) + 1 at the exact 180-second boundary and rejects repeats", async () => {

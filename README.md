@@ -93,9 +93,30 @@ with the default divisor, the formula still adds 1 RM. The default divisor is
 `GameRuleSetting.calcShortenRMProduct`. Free RM is spent before paid RM, and
 the production's start timestamp is moved back by exactly its remaining time.
 
-Reward delivery is not included in shortening. The shipped production reward
-states and possible happiness/tap rewards depend on `FurnitureProductData`,
-tap callbacks, and furniture-happiness configuration; the available server
-extracts do not establish a complete reward table or exact payout. In
-particular, an empty `furniture_item_productions` listing is not evidence that
-the reward is empty. Production completion reward emulation remains a gap.
+The `ADD_POOL_HAPINESS` request uses parallel `furniture_uids` and `tap_nums`
+arrays. The online server pays the verifiable room-tap case (`uid == -1`):
+the client sends the number of room taps accumulated by `ProductionManager`,
+and `UserData.addGameMoneyAtFurnitureTapped` pays
+`max(1, int(tap_hapiness) / 10)` GM per tap. The payload has no active room id,
+so the server uses the first persisted `RoomEditData` as a documented fallback,
+not a sum across rooms. Happiness is derived like `UserData.load` and
+`FurnitureAmountData.updateTapGM`: count distinct inventory furniture UIDs by
+furniture ID whose serialized `room_id` matches that room (placed and
+unplaced), apply `FurnitureSetting.calcTapGM`, then sum the
+results plus `GameRuleSetting.initial_tap_gm` (shipped value 0). Shipped
+`furnitures.conf.sq` has `base_tap_gm = 5` for 303 records; furniture `100004`
+overrides it to 0; the default for an unspecified base remains 5. Rates are
+`[1, 1.6, 1.8]` by instance count, reusing the last rate above three. This
+implements GM only; it is not an item reward.
+
+There is no server-visible request id or cumulative tap counter for the
+`uid == -1` batch, so replay-proof/idempotent payment cannot be guaranteed for
+a retried request. Client-side pool counters are reset before sending. Also,
+the shipped Squirrel/bytes and available settings do not establish the final
+production item payout or `PRODUCT_TAP` payout. The offline Java handler's
+fixed `+10 GM` for `PRODUCT_TAP` is not supported by the preserved Squirrel
+reward logic, so the online handler returns the documented fallback fields
+`add_gm: 0`, `bonus_hapiness: 0`, and `bonus_recover_time: -1` without a GM
+credit. `PRODUCT_COMPLETE` continues returning the wire-compatible empty JSON
+reward array rather than inventing an item or quantity. Completion reward
+parity remains a gap.

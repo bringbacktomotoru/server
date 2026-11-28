@@ -6,6 +6,7 @@
 export class MemoryStore {
   constructor() {
     this.players = new Map();
+    this.playerSnapshots = new WeakMap();
     this.takeoverCodes = new Map();
     this.configs = new Map();
     this.reports = [];
@@ -13,11 +14,24 @@ export class MemoryStore {
 
   async getPlayer(uuid) {
     const raw = this.players.get(uuid);
-    return raw ? JSON.parse(raw) : null;
+    if (!raw) return null;
+    const player = JSON.parse(raw);
+    this.playerSnapshots.set(player, { uuid, raw });
+    return player;
   }
 
   async savePlayer(uuid, userData) {
-    this.players.set(uuid, JSON.stringify(userData));
+    const serialized = JSON.stringify(userData);
+    const snapshot = userData && this.playerSnapshots.get(userData);
+    if (snapshot?.uuid === uuid) {
+      if (this.players.get(uuid) !== snapshot.raw) {
+        throw new Error(`Concurrent player update for ${uuid}`);
+      }
+    }
+    this.players.set(uuid, serialized);
+    if (userData && typeof userData === "object") {
+      this.playerSnapshots.set(userData, { uuid, raw: serialized });
+    }
   }
 
   async deletePlayer(uuid) {

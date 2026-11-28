@@ -4,6 +4,7 @@
  */
 
 import { ALL_TUTORIAL_IDS, EPOCH_201511 } from "../constants.js";
+import { maxCostumeHealth } from "./workCatalog.js";
 
 const encoder = new TextEncoder();
 
@@ -83,7 +84,7 @@ export async function createDefaultUser(uid, { debug = false, skipTutorials = fa
         id: 109001,
         exp: 0,
         level: 1,
-        health: 100,
+        health: maxCostumeHealth(109001),
         pat_time: 0,
         pat_power: 3,
         pat_mood: 0,
@@ -91,7 +92,7 @@ export async function createDefaultUser(uid, { debug = false, skipTutorials = fa
         motions: [],
       },
     ],
-    work_rewards: [],
+    work_rewards: {},
     items: {},
     purchase_records: {},
     gacha_data: [],
@@ -189,7 +190,7 @@ export function ensureCostume(ud, costumeId) {
       id: costumeId,
       exp: 0,
       level: 1,
-      health: 100,
+      health: maxCostumeHealth(costumeId),
       pat_time: 0,
       pat_power: 3,
       pat_mood: 0,
@@ -224,15 +225,37 @@ export function serializeUserdata(ud) {
   const furnitures = Array.isArray(ud.furnitures) ? ud.furnitures : [];
   out.push(furnitures.length);
   for (const f of furnitures) {
+    const product = f.product && typeof f.product === "object" ? f.product : null;
     out.push(
       toInt(f.furniture_id),
       toInt(f.uid),
       toInt(f.exp, 0),
       toInt(f.level, 1),
       toInt(f.current_view_index, 0),
-      toInt(f.product_type, 0),
-      toInt(f.room_id ?? f.room_idx, 1),
     );
+    if (!product) {
+      out.push(0);
+    } else {
+      const costumeIds = Array.isArray(product.costume_id_list) ? product.costume_id_list : [];
+      const states = Array.isArray(product.reward_states) ? product.reward_states : [];
+      out.push(
+        toInt(product.type),
+        toInt(product.uid, f.uid),
+        toInt(product.type),
+        toInt(product.id, 1),
+        toInt(product.start_time),
+        toInt(product.product_time, -1),
+        toInt(product.state),
+        costumeIds.length,
+        ...costumeIds.map((id) => toInt(id)),
+        toInt(product.room_index, -1),
+        product.has_motion_reward ? 1 : 0,
+        states.length,
+        ...states.map((state) => toInt(state)),
+        toInt(product.tapped_num),
+      );
+    }
+    out.push(toInt(f.room_id ?? f.room_idx, 1));
   }
 
   // 2. RoomSlotData list
@@ -286,11 +309,35 @@ export function serializeUserdata(ud) {
       motions.length,
     );
     for (const m of motions) out.push(toInt(m));
-    out.push(0); // has_work_data = 0
+    const work = c.work_data;
+    out.push(work ? 1 : 0);
+    if (work) {
+      out.push(
+        toInt(work.state, 1),
+        toInt(work.start_time),
+        toInt(work.costume_id, toInt(c.id)),
+        toInt(work.work_id),
+        toInt(work.room_id, 1),
+      );
+    }
   }
 
   // 7. WorkRewardData list
-  out.push(0);
+  const workRewards =
+    ud.work_rewards && typeof ud.work_rewards === "object" ? Object.entries(ud.work_rewards) : [];
+  out.push(workRewards.length);
+  for (const [costumeId, actions] of workRewards) {
+    const entries = actions && typeof actions === "object" ? Object.entries(actions) : [];
+    out.push(toInt(costumeId), entries.length);
+    for (const [workId, indices] of entries) {
+      const list = Array.isArray(indices) ? indices : [];
+      out.push(toInt(workId), list.length);
+      for (const index of list) out.push(toInt(index));
+    }
+    // The shipped CostumeActionSetting settings currently use reward_version=0.
+    out.push(entries.length);
+    for (const [workId] of entries) out.push(toInt(workId), 0);
+  }
 
   // 8. Items map (id:int, nums:int)
   const items = ud.items && typeof ud.items === "object" ? Object.entries(ud.items) : [];
@@ -320,8 +367,24 @@ export function serializeUserdata(ud) {
   // 12. CostumeRequestData list
   out.push(0);
 
-  // 13. MailData list
-  out.push(0);
+  // 13. MailData (176.sk.sq / MailData.sk.sq: 11 fields)
+  const mails = Array.isArray(ud.mails) ? ud.mails : [];
+  out.push(mails.length);
+  for (const mail of mails) {
+    out.push(
+      toInt(mail.mail_id ?? mail.id, -1),
+      toInt(mail.limit_time, 0),
+      toInt(mail.message_type, 0),
+      String(mail.title ?? ""),
+      String(mail.message ?? ""),
+      toInt(mail.item_kind, 0),
+      toInt(mail.item_id, 0),
+      toInt(mail.item_amount, 0),
+      toInt(mail.item_target_id, 0),
+      Boolean(mail.is_read ?? mail.read_flag ?? false),
+      Boolean(mail.has_item ?? true),
+    );
+  }
 
   // 14. CharacterData list (162.sk.sq:26-47)
   const characters = Array.isArray(ud.characters) ? ud.characters : [];

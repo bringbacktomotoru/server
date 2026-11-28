@@ -68,3 +68,55 @@ Configure the `BUILDS_DISPATCH_TOKEN` Actions secret in this repository with a f
 - [Tools](https://github.com/bringbacktomotoru/tools) — reverse-engineering utilities and the APK builder
 - [Builds](https://github.com/bringbacktomotoru/builds/releases) — downloadable Android APKs
 - [Offline server](https://github.com/bringbacktomotoru/offline) — the Java backend embedded in offline APKs
+## Work handlers (1101–1105)
+
+Work state is persisted per costume and serialized in the client `CostumeData`
+and `WorkRewardData` slots. `src/domain/workCatalog.js` ports the 57 action
+presets and 289 costume-to-actions mappings from offline commit `c453cb8`
+(`WorkCatalog.java`), itself built from the shipped costume/action settings.
+The catalog includes the source health-table selection, character association,
+work durations, health costs, experience/GM rewards, and weighted item tables.
+The server returns the four client reward tuples in the same flat-array wire
+shape as the offline handler. Reward version defaults to the client setting's
+shipped value of zero; runtime Squirrel overrides are not loaded by this
+service, so override versions remain outside this catalog.
+
+## Production shortening
+
+Production shortening is served on protocol command `PRODUCT_SHORTEN` **1255**:
+`GameSession.shortenProduct` sends a producer `uid` to that command. Command
+1252 is `PRODUCT_COMPLETE`, so it is intentionally not reused. The shortening
+tariff is `floor(remaining_seconds / shorten_product_per_sec) + 1` (zero when
+there is no remaining time). At an exact multiple, including exactly 180 seconds
+with the default divisor, the formula still adds 1 RM. The default divisor is
+180 seconds per RM, as in
+`GameRuleSetting.calcShortenRMProduct`. Free RM is spent before paid RM, and
+the production's start timestamp is moved back by exactly its remaining time.
+
+The `ADD_POOL_HAPINESS` request uses parallel `furniture_uids` and `tap_nums`
+arrays. The online server pays the verifiable room-tap case (`uid == -1`):
+the client sends the number of room taps accumulated by `ProductionManager`,
+and `UserData.addGameMoneyAtFurnitureTapped` pays
+`max(1, int(tap_hapiness) / 10)` GM per tap. The payload has no active room id,
+so the server uses the first persisted `RoomEditData` as a documented fallback,
+not a sum across rooms. Happiness is derived like `UserData.load` and
+`FurnitureAmountData.updateTapGM`: count distinct inventory furniture UIDs by
+furniture ID whose serialized `room_id` matches that room (placed and
+unplaced), apply `FurnitureSetting.calcTapGM`, then sum the
+results plus `GameRuleSetting.initial_tap_gm` (shipped value 0). Shipped
+`furnitures.conf.sq` has `base_tap_gm = 5` for 303 records; furniture `100004`
+overrides it to 0; the default for an unspecified base remains 5. Rates are
+`[1, 1.6, 1.8]` by instance count, reusing the last rate above three. This
+implements GM only; it is not an item reward.
+
+There is no server-visible request id or cumulative tap counter for the
+`uid == -1` batch, so replay-proof/idempotent payment cannot be guaranteed for
+a retried request. Client-side pool counters are reset before sending. Also,
+the shipped Squirrel/bytes and available settings do not establish the final
+production item payout or `PRODUCT_TAP` payout. The offline Java handler's
+fixed `+10 GM` for `PRODUCT_TAP` is not supported by the preserved Squirrel
+reward logic, so the online handler returns the documented fallback fields
+`add_gm: 0`, `bonus_hapiness: 0`, and `bonus_recover_time: -1` without a GM
+credit. `PRODUCT_COMPLETE` continues returning the wire-compatible empty JSON
+reward array rather than inventing an item or quantity. Completion reward
+parity remains a gap.

@@ -1,8 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleRequest } from "../src/app.js";
+import { gameServerTime } from "../src/domain/userData.js";
 import {
   ENTRANCE_CMD,
   MAIN_CMD,
+  RESPONSE_ERROR_OTHERS,
   RESPONSE_INVALID_REQUEST,
   RESPONSE_NOT_ALLOWED,
   RESPONSE_SESSION_CLOSED,
@@ -42,8 +44,19 @@ function consumeUserdataArray(datas) {
   const fNum = get();
   parsed.furnitures = [];
   for (let i = 0; i < fNum; i++) {
-    const [fid, uid, _exp, lvl, _viewIdx, ptype, roomId] = Array.from({ length: 7 }, get);
-    expect(ptype).toBe(0);
+    const [fid, uid, _exp, lvl, _viewIdx, ptype] = Array.from({ length: 6 }, get);
+    if (ptype > 0) {
+      for (let j = 0; j < 5; j++) get(); // producer uid, type, product id, start, duration
+      get(); // state
+      const costumeCount = get();
+      for (let j = 0; j < costumeCount; j++) get();
+      get(); // room index
+      get(); // motion reward flag
+      const stateCount = get();
+      for (let j = 0; j < stateCount; j++) get();
+      get(); // tapped count
+    }
+    const roomId = get();
     parsed.furnitures.push({ furniture_id: fid, uid, level: lvl, room_id: roomId });
   }
 
@@ -147,20 +160,24 @@ function consumeUserdataArray(datas) {
 
   // 16. Panel missions
   const pmNum = get();
+  parsed.panel_missions = [];
   for (let i = 0; i < pmNum; i++) {
-    get(); // id
+    const id = get();
     const mLen = get();
+    const missions = [];
     for (let j = 0; j < mLen; j++) {
+      const missionId = get();
       get();
       get();
       get();
-      get();
+      missions.push(missionId);
     }
     get(); // all_cleared
     get(); // clear_date
     get(); // received_reward
     const prevLen = get();
     for (let j = 0; j < prevLen; j++) get();
+    parsed.panel_missions.push({ id, missions });
   }
 
   // 17. Reply records
@@ -465,9 +482,390 @@ describe("Tomoserver E2E protocol & handlers", () => {
 
     for (const cmd of allCmds) {
       const r = await postEnc(store, env, "/app_kitty/main", { sid, cmd, params: {}, seq: 1 });
-      expect(r.ret).toBe(RESPONSE_SUCCEED);
+      expect(r.ret, `unexpected ret for command ${cmd}`).toBe(
+        [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN,
+          MAIN_CMD.PANELMISSION_RECEIVE_REWARD].includes(cmd) ||
+          [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE].includes(cmd)
+          ? -1
+          : RESPONSE_SUCCEED,
+      );
       expect(r.cmd).toBe(cmd);
     }
+  });
+
+  it("persists, times and pays work once", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "work-player",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const started = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_START,
+      params: [109001, 0],
+    });
+    expect(started.work_id).toBe(1);
+    const active = await store.getPlayer("work-player");
+    expect(active.costumes[0].work_data).toMatchObject({ work_id: 1, costume_id: 109001 });
+
+    const remaining = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_UPDATE,
+      params: 109001,
+    });
+    expect(remaining.remaining_time).toBeGreaterThan(0);
+    expect((await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_COMPLETE,
+      params: 109001,
+    })).reward_index).toBe(-1);
+
+    active.costumes[0].work_data.start_time -= 31;
+    await store.savePlayer("work-player", active);
+    const complete = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_COMPLETE,
+      params: 109001,
+    });
+    expect(complete.work_id).toBe(1);
+    expect(complete.reward_index).toBeGreaterThanOrEqual(0);
+    const afterFirstClaim = await store.getPlayer("work-player");
+    expect(afterFirstClaim.costumes[0].work_data).toBeUndefined();
+    const paidItems = afterFirstClaim.furnitures.filter((f) => [7001, 6903, 7105].includes(f.furniture_id));
+    expect(paidItems).toHaveLength(1);
+
+    const replay = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.WORK_COMPLETE,
+      params: 109001,
+    });
+    expect(replay.reward_index).toBe(-1);
+    expect((await store.getPlayer("work-player")).furnitures.filter((f) => [7001, 6903, 7105].includes(f.furniture_id))).toHaveLength(1);
+  });
+
+  it("applies catalog shop purchases and rejects unaffordable or limited buys without charging", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "shop-contract",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const buy = async (shop_id) => postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.SHOP_BUY, params: { shop_id }, seq: 1,
+    });
+
+    const before = await store.getPlayer("shop-contract");
+    const purchased = await buy(1); // furniture 10806, price 150 GM
+    expect(purchased.ret).toBe(RESPONSE_SUCCEED);
+    expect(JSON.parse(purchased.reward0).slice(1, 4)).toEqual([5, 10806, 1]);
+    let saved = await store.getPlayer("shop-contract");
+    expect(saved.gmoney).toBe(before.gmoney - 150);
+    expect(saved.furnitures.some((f) => f.furniture_id === 10806)).toBe(true);
+
+    const cash = await buy(1410); // cash-only costume
+    expect(cash.ret).not.toBe(RESPONSE_SUCCEED);
+    expect((await store.getPlayer("shop-contract")).gmoney).toBe(saved.gmoney);
+
+    // Set up the exact catalog-limited item at the cap.
+    saved.purchase_records["1000"] = 1;
+    await store.savePlayer("shop-contract", saved);
+    const limited = await buy(1000);
+    expect(limited.ret).not.toBe(RESPONSE_SUCCEED);
+    expect((await store.getPlayer("shop-contract")).gmoney).toBe(saved.gmoney);
+
+    saved.gmoney = 100;
+    await store.savePlayer("shop-contract", saved);
+    const unaffordable = await buy(1);
+    expect(unaffordable.ret).not.toBe(RESPONSE_SUCCEED);
+    expect((await store.getPlayer("shop-contract")).gmoney).toBe(100);
+  });
+
+  it("rejects a stale concurrent shop write instead of charging twice", async () => {
+    const store = new MemoryStore();
+    await store.savePlayer("concurrent-shop", { version: 3, gmoney: 500, purchase_records: {}, items: {} });
+    const [first, second] = await Promise.all([
+      store.getPlayer("concurrent-shop"),
+      store.getPlayer("concurrent-shop"),
+    ]);
+    for (const player of [first, second]) {
+      player.gmoney -= 150;
+      player.items[10806] = Number(player.items[10806] ?? 0) + 1;
+      player.purchase_records["1"] = Number(player.purchase_records["1"] ?? 0) + 1;
+    }
+
+    const results = await Promise.allSettled([
+      store.savePlayer("concurrent-shop", first),
+      store.savePlayer("concurrent-shop", second),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(await store.getPlayer("concurrent-shop")).toMatchObject({
+      gmoney: 350,
+      items: { 10806: 1 },
+      purchase_records: { 1: 1 },
+    });
+  });
+
+  it("sells only catalog-enabled furniture for its configured sell price", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "sell-contract",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const before = await store.getPlayer("sell-contract");
+    const response = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.SELL_FURNITURE, params: 1, seq: 1,
+    });
+    expect(response.ret).toBe(RESPONSE_SUCCEED);
+    const saved = await store.getPlayer("sell-contract");
+    expect(saved.furnitures.some((f) => f.uid === 1)).toBe(false);
+    expect(saved.gmoney - before.gmoney).toBe(3); // furnitures.conf: 8401 sell_price
+
+    const rejected = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.SELL_FURNITURE, params: 999999, seq: 1,
+    });
+    expect(rejected.ret).not.toBe(RESPONSE_SUCCEED);
+  });
+
+  it("starts, persists, and reports production using furniture production settings", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-player",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+
+    const started = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_START,
+      params: { uid: 1, costumeIds: [109001], roomIndex: 0 },
+      seq: 1,
+    });
+    expect(started.ret).toBe(RESPONSE_SUCCEED);
+    expect(started.product_time).toBe(300);
+    expect(JSON.parse(started.reward_states)).toEqual([0, 1, 2, 3]);
+
+    const update = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_UPDATE,
+      params: {},
+      seq: 2,
+    });
+    expect(update.production_list).toHaveLength(1);
+    expect(update.production_list[0]).toMatchObject({
+      uid: 1,
+      type: 1,
+      id: 1,
+      product_time: 300,
+      state: 2,
+      costume_id_list: "[109001]",
+    });
+
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE,
+      params: { uids: [1], new_reward_states: [3] },
+      seq: 3,
+    });
+    expect(
+      (await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.reward_states,
+    ).toEqual([0, 1, 2, 3]);
+
+    const waiting = await store.getPlayer("production-player");
+    waiting.furnitures.find((f) => f.uid === 1).product.start_time -= 6;
+    await store.savePlayer("production-player", waiting);
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE,
+      params: { uids: [1], new_reward_states: [1] },
+      seq: 4,
+    });
+    const beforeProductTap = await store.getPlayer("production-player");
+    const productTap = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_TAP,
+      params: { uid: 1 },
+      seq: 5,
+    });
+    expect(productTap).toMatchObject({ add_gm: 0, bonus_hapiness: 0, bonus_recover_time: -1 });
+    const saved = await store.getPlayer("production-player");
+    expect(saved.gmoney).toBe(beforeProductTap.gmoney);
+    expect(saved.furnitures.find((f) => f.uid === 1).product.tapped_num).toBe(1);
+
+    const product = saved.furnitures.find((f) => f.uid === 1).product;
+    product.start_time -= product.product_time + 1;
+    await store.savePlayer("production-player", saved);
+    const completed = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_COMPLETE,
+      params: { uid: 1 },
+      seq: 6,
+    });
+    expect(completed.reward).toEqual([]);
+    expect((await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.state).toBe(3);
+  });
+
+  it("uses the first saved room amount for pool GM, matching FurnitureAmountData", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-pool",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    const before = await store.getPlayer("production-pool");
+    // Java UserData.load / FurnitureAmountData parity fixture:
+    // room 1 inventory has three each of 8401, 1703, and 8402; only the
+    // first two are placed in layouts. 100004 is the explicit base_tap_gm=0
+    // override. Room 2 has three 1704s and must not affect room 1's payout.
+    before.furnitures.push(
+      { furniture_id: 8401, uid: 3, room_id: 1 },
+      { furniture_id: 1703, uid: 4, room_id: 1 },
+      { furniture_id: 8401, uid: 12, room_id: 1 },
+      { furniture_id: 1703, uid: 13, room_id: 1 },
+      { furniture_id: 8402, uid: 5, room_id: 1 },
+      { furniture_id: 8402, uid: 6, room_id: 1 },
+      { furniture_id: 8402, uid: 7, room_id: 1 },
+      { furniture_id: 100004, uid: 8, room_id: 1 },
+      { furniture_id: 1704, uid: 9, room_id: 2 },
+      { furniture_id: 1704, uid: 10, room_id: 2 },
+      { furniture_id: 1704, uid: 11, room_id: 2 },
+    );
+    before.room_edits.push({
+      uid: 2,
+      room_id: 2,
+      layouts: [],
+      gmoney: 0,
+    });
+    await store.savePlayer("production-pool", before);
+
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.ADD_POOL_HAPINESS,
+      params: { furniture_uids: [-1], tap_nums: [3] },
+      seq: 1,
+    });
+    // Three furniture IDs contribute 9 each => int(27 / 10) = 2 GM/tap.
+    // Layout-only calculation would pay 2; summing rooms would pay 9.
+    expect((await store.getPlayer("production-pool")).gmoney).toBe(before.gmoney + 6);
+  });
+
+  it("does not credit PRODUCT_TAP without a documented payout", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-tap-fallback",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const before = await store.getPlayer("production-tap-fallback");
+    const result = await postEnc(store, env, "/app_kitty/main", {
+      sid: auth.sessionId,
+      cmd: MAIN_CMD.PRODUCT_TAP,
+      params: { uid: 1 },
+      seq: 1,
+    });
+    expect(result).toMatchObject({ add_gm: 0, bonus_hapiness: 0, bonus_recover_time: -1 });
+    expect((await store.getPlayer("production-tap-fallback")).gmoney).toBe(before.gmoney);
+  });
+
+  it("charges floor(time / step) + 1 at the exact 180-second boundary and rejects repeats", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-28T12:30:00Z"));
+    try {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-shorten",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.PRODUCT_START,
+      params: { uid: 1, costumeIds: [109001], roomIndex: 0 },
+      seq: 1,
+    });
+    const before = await store.getPlayer("production-shorten");
+    const product = before.furnitures.find((f) => f.uid === 1).product;
+    product.start_time = gameServerTime();
+    product.product_time = 180;
+    before.freerm = 1;
+    before.rmoney = 2;
+    await store.savePlayer("production-shorten", before);
+
+    const response = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 2,
+    });
+    expect(response.ret).toBe(RESPONSE_SUCCEED);
+    const saved = await store.getPlayer("production-shorten");
+    expect(saved.freerm).toBe(0);
+    expect(saved.rmoney).toBe(1);
+    expect(saved.furnitures.find((f) => f.uid === 1).product.start_time).toBe(gameServerTime() - 180);
+    expect(saved.furnitures.find((f) => f.uid === 1).product.reward_states).toEqual([0, 1, 2, 3]);
+
+    const repeated = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 3,
+    });
+    expect(repeated.ret).toBe(RESPONSE_ERROR_OTHERS);
+    const afterRepeat = await store.getPlayer("production-shorten");
+    expect(afterRepeat.freerm).toBe(0);
+    expect(afterRepeat.rmoney).toBe(1);
+    expect(afterRepeat.furnitures.find((f) => f.uid === 1).product.start_time).toBe(gameServerTime() - 180);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects unaffordable and missing-producer shortening without mutating state", async () => {
+    const store = new MemoryStore();
+    const env = makeEnv();
+    const auth = await postEnc(store, env, "/app_kitty/entrance", {
+      uuid: "production-shorten-invalid",
+      cmd: ENTRANCE_CMD.AUTH,
+    });
+    const sid = auth.sessionId;
+    await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_START,
+      params: { uid: 1, costumeIds: [109001], roomIndex: 0 }, seq: 1,
+    });
+    const before = await store.getPlayer("production-shorten-invalid");
+    before.furnitures.find((f) => f.uid === 1).product.start_time = gameServerTime();
+    before.furnitures.find((f) => f.uid === 1).product.product_time = 181;
+    before.freerm = 0;
+    before.rmoney = 0;
+    await store.savePlayer("production-shorten-invalid", before);
+
+    const unaffordable = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 2,
+    });
+    expect(unaffordable.ret).toBe(RESPONSE_ERROR_OTHERS);
+    const after = await store.getPlayer("production-shorten-invalid");
+    expect(after.freerm).toBe(0);
+    expect(after.rmoney).toBe(0);
+    expect(after.furnitures.find((f) => f.uid === 1).product.start_time).toBe(
+      before.furnitures.find((f) => f.uid === 1).product.start_time,
+    );
+
+    const missing = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 99999 }, seq: 3,
+    });
+    expect(missing.ret).toBe(RESPONSE_ERROR_OTHERS);
+    expect((await store.getPlayer("production-shorten-invalid")).furnitures.find((f) => f.uid === 1).product.start_time)
+      .toBe(before.furnitures.find((f) => f.uid === 1).product.start_time);
+
+    const completed = await store.getPlayer("production-shorten-invalid");
+    completed.furnitures.find((f) => f.uid === 1).product.state = 3;
+    await store.savePlayer("production-shorten-invalid", completed);
+    const finished = await postEnc(store, env, "/app_kitty/main", {
+      sid, cmd: MAIN_CMD.PRODUCT_SHORTEN, params: { uid: 1 }, seq: 4,
+    });
+    expect(finished.ret).toBe(RESPONSE_ERROR_OTHERS);
   });
 
   it("enforces fail-closed security controls against abuse and injection", async () => {

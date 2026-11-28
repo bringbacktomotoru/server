@@ -366,8 +366,24 @@ export function serializeUserdata(ud) {
   // 12. CostumeRequestData list
   out.push(0);
 
-  // 13. MailData list
-  out.push(0);
+  // 13. MailData (176.sk.sq / MailData.sk.sq: 11 fields)
+  const mails = Array.isArray(ud.mails) ? ud.mails : [];
+  out.push(mails.length);
+  for (const mail of mails) {
+    out.push(
+      toInt(mail.mail_id ?? mail.id, -1),
+      toInt(mail.limit_time, 0),
+      toInt(mail.message_type, 0),
+      String(mail.title ?? ""),
+      String(mail.message ?? ""),
+      toInt(mail.item_kind, 0),
+      toInt(mail.item_id, 0),
+      toInt(mail.item_amount, 0),
+      toInt(mail.item_target_id, 0),
+      Boolean(mail.is_read ?? mail.read_flag ?? false),
+      Boolean(mail.has_item ?? true),
+    );
+  }
 
   // 14. CharacterData list (162.sk.sq:26-47)
   const characters = Array.isArray(ud.characters) ? ud.characters : [];

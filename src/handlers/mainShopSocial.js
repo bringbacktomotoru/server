@@ -352,27 +352,108 @@ export function registerShopSocialHandlers() {
   );
 
   // ---- Mail ----
-  registerMain(MAIN_CMD.RECEIVE_NEW_MAIL, async () =>
-    makeMainResponse(MAIN_CMD.RECEIVE_NEW_MAIL, { mails: [] }),
-  );
-  registerMain(MAIN_CMD.SET_READ_MAIL_FLAG, async () =>
-    makeMainResponse(MAIN_CMD.SET_READ_MAIL_FLAG),
-  );
-  registerMain(MAIN_CMD.DELETE_MAIL, async () => makeMainResponse(MAIN_CMD.DELETE_MAIL));
+  const getMailId = (params) => {
+    const raw = params && typeof params === "object" && !Array.isArray(params)
+      ? (params.mail_id ?? params.id)
+      : params;
+    if (raw === null || raw === undefined || raw === "") return -1;
+    const id = Number(raw);
+    return Number.isFinite(id) ? Math.trunc(id) : -1;
+  };
+  const getMails = (ud) => {
+    if (!Array.isArray(ud.mails)) ud.mails = [];
+    return ud.mails;
+  };
+  const findMail = (mails, id) =>
+    mails.find((mail) => Math.trunc(Number(mail?.mail_id ?? mail?.id ?? -1)) === id);
+  const hasMailItem = (mail) => Boolean(mail?.has_item ?? true) && Number(mail?.item_amount ?? 0) > 0;
+  const mailReward = (mail, index) => {
+    const reward = [
+      Math.trunc(Number(mail.mail_id ?? mail.id ?? 0)),
+      Math.trunc(Number(mail.item_kind ?? 0)),
+      Math.trunc(Number(mail.item_id ?? 0)),
+      Math.trunc(Number(mail.item_amount ?? 0)),
+      Math.trunc(Number(mail.item_target_id ?? 0)),
+    ];
+    if (index !== undefined) reward.push(index);
+    return JSON.stringify(reward);
+  };
+  const range = (params, length) => {
+    const object = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+    const start = Math.trunc(Number(object.start_idx ?? 0));
+    const end = Math.trunc(Number(object.end_idx ?? length - 1));
+    return [Number.isFinite(start) ? start : 0, Number.isFinite(end) ? end : length - 1];
+  };
 
-  registerMain(MAIN_CMD.RECEIVE_MAIL_ITEM, async () =>
-    makeMainResponse(MAIN_CMD.RECEIVE_MAIL_ITEM, {
-      reward: JSON.stringify([0, 0, 0, 100, 0]),
-    }),
-  );
+  registerMain(MAIN_CMD.RECEIVE_NEW_MAIL, async ({ store, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const mails = getMails(ud);
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.RECEIVE_NEW_MAIL, { mails });
+  });
+  registerMain(MAIN_CMD.SET_READ_MAIL_FLAG, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const mail = findMail(getMails(ud), getMailId(params));
+    if (mail && !mail.is_read) {
+      mail.is_read = true;
+      await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.SET_READ_MAIL_FLAG);
+  });
+  registerMain(MAIN_CMD.DELETE_MAIL, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const mails = getMails(ud);
+    const index = mails.findIndex((mail) =>
+      Math.trunc(Number(mail?.mail_id ?? mail?.id ?? -1)) === getMailId(params));
+    if (index >= 0) {
+      mails.splice(index, 1);
+      await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.DELETE_MAIL);
+  });
 
-  registerMain(MAIN_CMD.RECEIVE_ALL_MAIL_ITEM, async () =>
-    makeMainResponse(MAIN_CMD.RECEIVE_ALL_MAIL_ITEM, { rewards: [] }),
-  );
+  registerMain(MAIN_CMD.RECEIVE_MAIL_ITEM, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const mail = findMail(getMails(ud), getMailId(params));
+    let reward = "";
+    if (mail && hasMailItem(mail)) {
+      reward = mailReward(mail);
+      mail.has_item = false;
+      mail.is_read = true;
+      await store.savePlayer(uid, ud);
+    }
+    return makeMainResponse(MAIN_CMD.RECEIVE_MAIL_ITEM, { reward });
+  });
 
-  registerMain(MAIN_CMD.DELETE_MAILS, async () =>
-    makeMainResponse(MAIN_CMD.DELETE_MAILS, { idxes: [] }),
-  );
+  registerMain(MAIN_CMD.RECEIVE_ALL_MAIL_ITEM, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const mails = getMails(ud);
+    const [start, end] = range(params, mails.length);
+    const rewards = [];
+    for (let index = Math.max(0, start); index <= Math.min(end, mails.length - 1); index++) {
+      const mail = mails[index];
+      if (!hasMailItem(mail)) continue;
+      rewards.push(mailReward(mail, index));
+      mail.has_item = false;
+      mail.is_read = true;
+    }
+    if (rewards.length) await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.RECEIVE_ALL_MAIL_ITEM, { rewards });
+  });
+
+  registerMain(MAIN_CMD.DELETE_MAILS, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const mails = getMails(ud);
+    const [start, end] = range(params, mails.length);
+    const idxes = [];
+    for (let index = Math.min(end, mails.length - 1); index >= Math.max(0, start); index--) {
+      if (hasMailItem(mails[index])) continue;
+      mails.splice(index, 1);
+      idxes.push(index);
+    }
+    if (idxes.length) await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.DELETE_MAILS, { idxes });
+  });
 
   // ---- Motions & Capture ----
   registerMain(MAIN_CMD.CHARA_MOTION_REWARD, async () =>

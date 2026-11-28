@@ -576,6 +576,32 @@ describe("Tomoserver E2E protocol & handlers", () => {
     expect((await store.getPlayer("shop-contract")).gmoney).toBe(100);
   });
 
+  it("rejects a stale concurrent shop write instead of charging twice", async () => {
+    const store = new MemoryStore();
+    await store.savePlayer("concurrent-shop", { version: 3, gmoney: 500, purchase_records: {}, items: {} });
+    const [first, second] = await Promise.all([
+      store.getPlayer("concurrent-shop"),
+      store.getPlayer("concurrent-shop"),
+    ]);
+    for (const player of [first, second]) {
+      player.gmoney -= 150;
+      player.items[10806] = Number(player.items[10806] ?? 0) + 1;
+      player.purchase_records["1"] = Number(player.purchase_records["1"] ?? 0) + 1;
+    }
+
+    const results = await Promise.allSettled([
+      store.savePlayer("concurrent-shop", first),
+      store.savePlayer("concurrent-shop", second),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    expect(await store.getPlayer("concurrent-shop")).toMatchObject({
+      gmoney: 350,
+      items: { 10806: 1 },
+      purchase_records: { 1: 1 },
+    });
+  });
+
   it("sells only catalog-enabled furniture for its configured sell price", async () => {
     const store = new MemoryStore();
     const env = makeEnv();

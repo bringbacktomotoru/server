@@ -11,6 +11,7 @@ export class SqlStore {
       throw new Error("SqlStore requires a valid database handle (env.DB)");
     }
     this.db = db;
+    this.playerSnapshots = new WeakMap();
   }
 
   async getPlayer(uuid) {
@@ -19,13 +20,27 @@ export class SqlStore {
       .bind(uuid)
       .first();
     if (!row || typeof row.data !== "string") return null;
-    return JSON.parse(row.data);
+    const player = JSON.parse(row.data);
+    this.playerSnapshots.set(player, row.data);
+    return player;
   }
 
   async savePlayer(uuid, userData) {
     const now = Math.floor(Date.now() / 1000);
     const version = Number(userData.version ?? 3);
     const serialized = JSON.stringify(userData);
+    const snapshot = userData && this.playerSnapshots.get(userData);
+    if (snapshot !== undefined) {
+      const result = await this.db.prepare(
+        `UPDATE players SET data = ?, version = ?, updated_at = ?
+         WHERE uuid = ? AND data = ?`,
+      ).bind(serialized, version, now, uuid, snapshot).run();
+      if (!result?.meta?.changes) {
+        throw new Error(`Concurrent player update for ${uuid}`);
+      }
+      this.playerSnapshots.set(userData, serialized);
+      return;
+    }
     await this.db
       .prepare(
         `INSERT INTO players (uuid, data, version, created_at, updated_at)
@@ -37,6 +52,9 @@ export class SqlStore {
       )
       .bind(uuid, serialized, version, now, now)
       .run();
+    if (userData && typeof userData === "object") {
+      this.playerSnapshots.set(userData, serialized);
+    }
   }
 
   async deletePlayer(uuid) {

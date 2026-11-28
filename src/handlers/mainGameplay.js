@@ -13,6 +13,12 @@ import {
 import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
 import { FURNITURE_PRODUCTION_IDS, FURNITURE_TYPE_13_IDS } from "../domain/furnitureProduction.js";
+import {
+  WORK_ACTIONS,
+  WORK_CHARACTERS,
+  WORK_SETTINGS,
+  maxCostumeHealth,
+} from "../domain/workCatalog.js";
 
 const PRODUCTION_SETTINGS = Object.freeze({
   1: { product_time: 300, tap_nums: [30], wait_taps: [10], limit_tap_time: 290 },
@@ -39,16 +45,6 @@ function serializableProduction(product) {
   };
 }
 
-// costume_action_settings[1..3] are the default Hello Kitty actions in the
-// shipped costume settings. The repository does not currently load Squirrel
-// settings at runtime; keep the supported server-side work table explicit.
-const WORK_SETTINGS = {
-  1: { time: 30, health: 1, gm: 3, costumeExp: 1, roomExp: 1, rewards: [[5, 7001, 1, 34], [5, 6903, 1, 33], [5, 7105, 1, 33]] },
-  2: { time: 3600, health: 200, gm: 50, costumeExp: 10, roomExp: 5, rewards: [[3, 0, 100, 25], [2, 0, 3, 15], [9, 100, 1, 10], [5, 1706, 1, 16], [5, 6002, 1, 16], [5, 5603, 1, 17]] },
-  3: { time: 10800, health: 500, gm: 120, costumeExp: 25, roomExp: 10, rewards: [[3, 0, 250, 25], [2, 0, 3, 10], [9, 101, 1, 10], [5, 3901, 1, 11], [5, 6401, 1, 11], [5, 1903, 1, 11], [5, 1901, 1, 11], [5, 1711, 1, 11]] },
-};
-const DEFAULT_COSTUME_ACTIONS = { 109001: [1, 2, 3] };
-
 function workParams(params) {
   const values = Array.isArray(params) ? params : [];
   const costumeId = Number(values[0] ?? (typeof params === "number" ? params : params?.costume_id));
@@ -63,7 +59,7 @@ function workCostume(ud, costumeId) {
 function pickWorkReward(setting, rewardData) {
   const known = new Set(rewardData?.[setting.id] ?? []);
   const available = setting.rewards.map((r, index) => ({ r, index })).filter(({ index }) => !known.has(index));
-  if (!available.length) return null;
+  if (!available.length) return { r: [-1, 3, 0, setting.gm, 100], index: -1 };
   const total = available.reduce((sum, { r }) => sum + r[3], 0);
   let roll = Math.random() * total;
   return available.find(({ r }) => (roll -= r[3]) < 0) ?? available[available.length - 1];
@@ -97,7 +93,7 @@ export function registerGameplayHandlers() {
   registerMain(MAIN_CMD.WORK_START, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     const { costumeId, selection } = workParams(params);
-    const actions = DEFAULT_COSTUME_ACTIONS[costumeId];
+    const actions = WORK_ACTIONS[costumeId];
     const costume = workCostume(ud, costumeId);
     const workId = actions?.[selection] ?? -1;
     const setting = WORK_SETTINGS[workId];
@@ -137,8 +133,10 @@ export function registerGameplayHandlers() {
       return makeMainResponse(MAIN_CMD.WORK_COMPLETE, { work_id: work?.work_id ?? -1, reward_index: -1 });
     }
     const collected = ud.work_rewards?.[costumeId]?.[work.work_id] ?? [];
-    const { r, index } = pickWorkReward({ ...setting, id: work.work_id }, { [work.work_id]: collected });
-    const granted = r ?? [3, 0, setting.gm, 100];
+    const { r: granted, index } = pickWorkReward(
+      { ...setting, id: work.work_id },
+      { [work.work_id]: collected },
+    );
     const rewardIds = [allocUid(ud), allocUid(ud), allocUid(ud), allocUid(ud)];
     const roomId = Number(work.room_id ?? 1);
     addGm(ud, setting.gm + (granted[0] === 3 ? granted[2] : 0));
@@ -148,11 +146,12 @@ export function registerGameplayHandlers() {
       ud.furnitures ??= [];
       ud.furnitures.push({ furniture_id: granted[1], uid: rewardIds[3], exp: 0, level: 1, current_view_index: 0, product_type: 0, room_id: 1 });
     } else if (granted[0] === 9) {
-      const character = ud.characters?.find((c) => Number(c.id) === Math.floor(costumeId / 1000));
+      const characterId = WORK_CHARACTERS[costumeId] ?? Math.floor(costumeId / 1000);
+      const character = ud.characters?.find((c) => Number(c.id) === characterId);
       if (character && !character.motions.includes(granted[1])) character.motions.push(granted[1]);
     }
-    if (index !== undefined) {
-      ud.work_rewards ??= {};
+    if (index >= 0) {
+      if (!ud.work_rewards || Array.isArray(ud.work_rewards)) ud.work_rewards = {};
       ud.work_rewards[costumeId] ??= {};
       ud.work_rewards[costumeId][work.work_id] ??= [];
       ud.work_rewards[costumeId][work.work_id].push(index);
@@ -161,7 +160,7 @@ export function registerGameplayHandlers() {
     await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.WORK_COMPLETE, {
       work_id: work.work_id,
-      reward_index: index ?? -1,
+      reward_index: index,
       reward0: JSON.stringify([rewardIds[0], 11, costumeId, setting.costumeExp ?? 0, costumeId]),
       reward1: JSON.stringify([rewardIds[1], 13, roomId, setting.roomExp ?? 0, roomId]),
       reward2: JSON.stringify([rewardIds[2], 3, 0, setting.gm, 0]),
@@ -175,7 +174,10 @@ export function registerGameplayHandlers() {
     const costume = workCostume(ud, costumeId);
     const workId = costume?.work_data?.work_id ?? -1;
     if (costume?.work_data) {
-      costume.health = Math.min(100, Number(costume.health ?? 0) + (WORK_SETTINGS[workId]?.health ?? 0));
+      costume.health = Math.min(
+        maxCostumeHealth(costume.id, costume.level),
+        Number(costume.health ?? 0) + (WORK_SETTINGS[workId]?.health ?? 0),
+      );
       delete costume.work_data;
       await store.savePlayer(uid, ud);
     }

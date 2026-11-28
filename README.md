@@ -68,20 +68,20 @@ Configure the `BUILDS_DISPATCH_TOKEN` Actions secret in this repository with a f
 - [Tools](https://github.com/bringbacktomotoru/tools) — reverse-engineering utilities and the APK builder
 - [Builds](https://github.com/bringbacktomotoru/builds/releases) — downloadable Android APKs
 - [Offline server](https://github.com/bringbacktomotoru/offline) — the Java backend embedded in offline APKs
-# Work handlers (1101–1105)
+## Work handlers (1101–1105)
 
 Work state is persisted per costume and serialized in the client `CostumeData`
-and `WorkRewardData` slots. The available source evidence establishes the
-default Hello Kitty action mapping (`[1, 2, 3]`) and the complete reward table
-for action 1. Actions 2 and 3 use their matching configuration records from
-`costume_action.conf.sq`. Other costume/action reward distributions, reward
-version overrides, work room assignment, and the full set of item delivery
-semantics cannot be proven from the server-side runtime configuration (that
-Squirrel configuration is not loaded by this service). They are deliberately
-not guessed: unknown costume/action selections are rejected and unverified
-reward distributions are not synthesized. This is a compatibility boundary,
-not a claim that the client configuration has only these actions.
-# Production shortening
+and `WorkRewardData` slots. `src/domain/workCatalog.js` ports the 57 action
+presets and 289 costume-to-actions mappings from offline commit `c453cb8`
+(`WorkCatalog.java`), itself built from the shipped costume/action settings.
+The catalog includes the source health-table selection, character association,
+work durations, health costs, experience/GM rewards, and weighted item tables.
+The server returns the four client reward tuples in the same flat-array wire
+shape as the offline handler. Reward version defaults to the client setting's
+shipped value of zero; runtime Squirrel overrides are not loaded by this
+service, so override versions remain outside this catalog.
+
+## Production shortening
 
 Production shortening is served on protocol command `PRODUCT_SHORTEN` **1255**:
 `GameSession.shortenProduct` sends a producer `uid` to that command. Command

@@ -4,6 +4,7 @@
  */
 
 import { ALL_TUTORIAL_IDS, EPOCH_201511 } from "../constants.js";
+import { maxCostumeHealth } from "./workCatalog.js";
 
 const encoder = new TextEncoder();
 
@@ -83,7 +84,7 @@ export async function createDefaultUser(uid, { debug = false, skipTutorials = fa
         id: 109001,
         exp: 0,
         level: 1,
-        health: 100,
+        health: maxCostumeHealth(109001),
         pat_time: 0,
         pat_power: 3,
         pat_mood: 0,
@@ -91,7 +92,7 @@ export async function createDefaultUser(uid, { debug = false, skipTutorials = fa
         motions: [],
       },
     ],
-    work_rewards: [],
+    work_rewards: {},
     items: {},
     purchase_records: {},
     gacha_data: [],
@@ -189,7 +190,7 @@ export function ensureCostume(ud, costumeId) {
       id: costumeId,
       exp: 0,
       level: 1,
-      health: 100,
+      health: maxCostumeHealth(costumeId),
       pat_time: 0,
       pat_power: 3,
       pat_mood: 0,

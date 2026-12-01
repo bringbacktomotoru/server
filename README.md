@@ -3,28 +3,37 @@
 [![CI](https://github.com/bringbacktomotoru/server/actions/workflows/ci.yml/badge.svg)](https://github.com/bringbacktomotoru/server/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bringbacktomotoru/server)](https://github.com/bringbacktomotoru/server/releases/latest)
 
-Tomoserver is the JavaScript backend for **Tomotoru (Hello Kitty Happy Life)**. Run it locally to test the Android client, or host it separately for an online build. It implements the SakanaGL `app_kitty` protocol for sign-in, account transfers, gameplay, and telemetry, and serves package metadata and game bundle downloads.
+Tomoserver is the JavaScript backend for **Tomotoru (Hello Kitty Happy Life)**. It implements the SakanaGL `app_kitty` protocol and serves package metadata and game bundle downloads. Run it locally to test the Android client, or deploy it separately for an online build.
 
 The **official Online APK** from [Tomotoru Builds](https://github.com/bringbacktomotoru/builds/releases) connects over the Internet to the server run by this project's maintainer. The server must be available to play, and it stores your progress. For your own server, build a custom APK that points to it, or use `online-test` for local testing.
 
 The **Offline APK** has its own server built into the app. It needs no Internet or separate server and saves progress on your device. The [v0.0.1 archive](https://github.com/bringbacktomotoru/builds/releases/tag/v0.0.1) contains the unmodified original APK, which is neither revival edition.
 
-## Quick start
+## Requirements
 
-Use **Node.js 22.13+** (CI runs on Node.js 22). From this checkout:
+- Node.js 22 (22.13+ recommended; CI uses Node.js 22).
+- npm.
+- For Android end-to-end testing, an Android device or emulator with ADB and a sibling checkout of the [`tools`](https://github.com/bringbacktomotoru/tools) repository.
+- For the optional wire-compatibility test, Python 3 and `pycryptodome`, plus a `tools` checkout.
+
+## Local development
+
+Install dependencies and start the standalone Node.js adapter:
 
 ```bash
 npm ci
 PORT=18880 SESSION_SECRET="$(openssl rand -hex 32)" npm start
 ```
 
-In another terminal, check that the server is reachable:
+`SESSION_SECRET` must be at least 32 characters for session and gameplay routes. The Node adapter defaults to `127.0.0.1:5000` when `HOST` and `PORT` are unset. Port `18880` matches the Android `online-test` build. Local player progress is stored in memory and resets when the server exits.
+
+Use [`.env.example`](.env.example) as the reference for runtime settings. The example is not loaded automatically by the Node adapter; provide environment variables through your shell or runtime configuration. Do not use the example `BLOWFISH_KEY=test` for a public deployment.
+
+Check that the server is reachable:
 
 ```bash
 curl --fail http://127.0.0.1:18880/health
 ```
-
-The Node adapter defaults to `127.0.0.1:5000` when `HOST` and `PORT` are unset. Port `18880` matches the Android `online-test` build. Local player progress is stored in memory and resets when the server exits.
 
 ### Connect the Android client
 
@@ -34,7 +43,9 @@ The Node adapter defaults to `127.0.0.1:5000` when `HOST` and `PORT` are unset. 
 
 The default manifest matches the base APK's bundles. If you serve patched bundles, configure a matching manifest.
 
-## Server entry points
+## Architecture and runtimes
+
+The shared request handler in [`src/app.js`](src/app.js) parses requests, dispatches protocol handlers, and builds responses. Protocol and game rules live in `src/`; storage is provided through a common in-memory or SQL store interface. Runtime-specific bindings stay in adapters and the Pages function entry point.
 
 | Entry point | Runtime | Player storage |
 | --- | --- | --- |
@@ -42,20 +53,22 @@ The default manifest matches the base APK's bundles. If you serve patched bundle
 | [`adapters/worker.js`](adapters/worker.js) | Cloudflare Workers | D1 via the `DB` binding |
 | [`functions/[[path]].js`](functions/%5B%5Bpath%5D%5D.js) | Cloudflare Pages Functions | D1 via the `DB` binding |
 
-All three share the request handler in [`src/app.js`](src/app.js). For a D1-backed instance, bind `DB` and apply the [initial migration](migrations/0001_init.sql). Supply `SESSION_SECRET` through the runtime environment; session and gameplay routes require at least 32 characters. See [`.env.example`](.env.example) for other runtime settings.
+All three share the request handler in [`src/app.js`](src/app.js). For a D1-backed instance, bind `DB` and apply the [initial migration](migrations/0001_init.sql) using the deployment environment's migration process. Supply `SESSION_SECRET` through the runtime environment; session and gameplay routes require at least 32 characters.
 
-## Development
+## Tests and lint
 
 ```bash
 npm run lint
 npm test
 ```
 
-For local HTTP checks and notes on the end-to-end smoke test, see the [wiki's verification guide](https://github.com/bringbacktomotoru/server/wiki/Local-Setup#verify-an-instance).
+Tests use Vitest. For local HTTP checks and notes on the end-to-end smoke test, see the [wiki's verification guide](https://github.com/bringbacktomotoru/server/wiki/Local-Setup#verify-an-instance).
 
 The CI test job also checks JavaScript/Python wire-protocol compatibility against `bringbacktomotoru/tools` (`main`). To run that comparison locally, install the `pycryptodome` Python package and set `TOMOTORU_TOOLS_DIR` to a tools checkout; optionally set `TOMOTORU_PYTHON` to the Python executable. Without the fixture checkout, the compatibility test is skipped.
 
-### Triggering builds
+## Deployment and build notifications
+
+Deploy the Node adapter with `npm start`, or use the Cloudflare Worker/Pages entry points with a D1 `DB` binding and the initial SQL migration. Configure runtime variables, especially a strong `SESSION_SECRET`, in the deployment environment. The exact platform-specific deployment procedure is managed outside this repository.
 
 After CI succeeds for a push to `main`, this repository sends a `repository_dispatch` event of type `upstream-changed` to [`bringbacktomotoru/builds`](https://github.com/bringbacktomotoru/builds). Its payload contains `repo` (the source repository) and `sha` (the pushed commit).
 
@@ -68,6 +81,8 @@ Configure the `BUILDS_DISPATCH_TOKEN` Actions secret in this repository with a f
 - [Tools](https://github.com/bringbacktomotoru/tools) — reverse-engineering utilities and the APK builder
 - [Builds](https://github.com/bringbacktomotoru/builds/releases) — downloadable Android APKs
 - [Offline server](https://github.com/bringbacktomotoru/offline) — the Java backend embedded in offline APKs
+
+See [CHANGELOG.md](CHANGELOG.md) for release history.
 ## Work handlers (1101–1105)
 
 Work state is persisted per costume and serialized in the client `CostumeData`

@@ -62,7 +62,7 @@ npm run lint
 npm test
 ```
 
-Tests use Vitest. For local HTTP checks and notes on the end-to-end smoke test, see the [wiki's verification guide](https://github.com/bringbacktomotoru/server/wiki/Local-Setup#verify-an-instance).
+Tests use Vitest. For local HTTP checks and the end-to-end smoke test, see `AGENTS.md` and the tests under `tests/`.
 
 The CI test job also checks JavaScript/Python wire-protocol compatibility against `bringbacktomotoru/tools` (`main`). To run that comparison locally, install the `pycryptodome` Python package and set `TOMOTORU_TOOLS_DIR` to a tools checkout; optionally set `TOMOTORU_PYTHON` to the Python executable. Without the fixture checkout, the compatibility test is skipped.
 
@@ -76,7 +76,7 @@ Configure the `BUILDS_DISPATCH_TOKEN` Actions secret in this repository with a f
 
 ## Project links
 
-- [Server wiki](https://github.com/bringbacktomotoru/server/wiki) — setup, configuration, and HTTP endpoints
+- [Repository guide](AGENTS.md) — architecture, setup, and conventions
 - [Game](https://github.com/bringbacktomotoru/game) — preserved client sources and technical documentation
 - [Tools](https://github.com/bringbacktomotoru/tools) — reverse-engineering utilities and the APK builder
 - [Builds](https://github.com/bringbacktomotoru/builds/releases) — downloadable Android APKs

@@ -13,11 +13,20 @@ import { loadConfig } from "../src/config.js";
 import { MemoryStore } from "../src/storage/memoryStore.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PUBLIC_DIR = path.resolve(__dirname, "../public");
+const PUBLIC_DIR = process.env.PUBLIC_DIR
+  ? path.resolve(process.env.PUBLIC_DIR)
+  : path.resolve(__dirname, "../public");
 
 const PORT = Number.parseInt(process.env.PORT || "5000", 10);
 const HOST = process.env.HOST || "127.0.0.1";
 const store = new MemoryStore();
+if (process.env.PKG_MANIFEST_FILE) {
+  const manifest = JSON.parse(fs.readFileSync(process.env.PKG_MANIFEST_FILE, "utf8"));
+  if (!manifest || typeof manifest !== "object" || !manifest.mainsxr || !Array.isArray(manifest.sxrlist)) {
+    throw new Error("PKG_MANIFEST_FILE must contain a package manifest with mainsxr and sxrlist");
+  }
+  await store.setConfig("pkg_json", manifest);
+}
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -50,7 +59,7 @@ const server = http.createServer(async (req, res) => {
     if (webRes) {
       const buf = Buffer.from(await webRes.arrayBuffer());
       const headers = Object.fromEntries(webRes.headers.entries());
-      headers["Content-Length"] = String(buf.byteLength);
+      headers["content-length"] = String(buf.byteLength);
       res.writeHead(webRes.status, headers);
       res.end(buf);
       return;
@@ -88,5 +97,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Tomoserver listening on http://${HOST}:${PORT}`);
+  console.log(`Tomoserver listening on http://${HOST}:${server.address().port}`);
 });

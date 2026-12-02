@@ -20,6 +20,19 @@ export class MemoryStore {
     return player;
   }
 
+  async getPlayerWithRevision(uuid) {
+    const userData = await this.getPlayer(uuid);
+    return userData ? { userData, revision: this.playerSnapshots.get(userData).raw } : null;
+  }
+
+  async compareAndSwapPlayer(uuid, revision, userData) {
+    if (this.players.get(uuid) !== revision) return false;
+    const raw = JSON.stringify(userData);
+    this.players.set(uuid, raw);
+    this.playerSnapshots.set(userData, { uuid, raw });
+    return true;
+  }
+
   async savePlayer(uuid, userData) {
     const serialized = JSON.stringify(userData);
     const snapshot = userData && this.playerSnapshots.get(userData);

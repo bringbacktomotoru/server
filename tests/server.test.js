@@ -301,7 +301,7 @@ describe("Tomoserver E2E protocol & handlers", () => {
     r = await postEnc(store, env, "/app_kitty/main", {
       sid,
       cmd: MAIN_CMD.LAYOUT_BUY,
-      params: { furniture_id: 2001 },
+      params: [1, 0, 1.25, 0, 2.5, 90],
       seq: 3,
     });
     expect(r.ret).toBe(RESPONSE_SUCCEED);
@@ -348,9 +348,9 @@ describe("Tomoserver E2E protocol & handlers", () => {
     const ud2 = consumeUserdataArray(allResp.userdata);
     expect(ud2.name).toBe("KittyFan");
     expect(ud2.sex).toBe(2);
-    expect(ud2.gmoney).toBe(5020);
+    expect(ud2.gmoney).toBe(4870);
     expect(ud2.costumes.some((c) => c.id === 109001)).toBe(true);
-    expect(ud2.furnitures.some((f) => f.furniture_id === 2001)).toBe(true);
+    expect(ud2.furnitures.some((f) => f.furniture_id === 10806)).toBe(true);
     expect(ud2.end_tutorial_ids).toContain(1);
 
     // 8. LOAD_CONF, CAPTURE, REGISTER_TOKEN, DELETE_MAIL, REPORT
@@ -486,7 +486,8 @@ describe("Tomoserver E2E protocol & handlers", () => {
         [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN,
           MAIN_CMD.PRODUCT_LEVELUP_START, MAIN_CMD.PRODUCT_LEVELUP_COMPLETE,
           MAIN_CMD.PANELMISSION_RECEIVE_REWARD].includes(cmd) ||
-          [MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE, MAIN_CMD.ADD_ROOM_CHARA,
+           [MAIN_CMD.LAYOUT_EDIT, MAIN_CMD.LAYOUT_REMOVE, MAIN_CMD.LAYOUT_BUY, MAIN_CMD.LAYOUT_BUY_NO_DELIVER,
+             MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE, MAIN_CMD.ADD_ROOM_CHARA,
             MAIN_CMD.REMOVE_ROOM_CHARA, MAIN_CMD.CHANGE_ROOM_CHARA].includes(cmd)
           ? -1
           : RESPONSE_SUCCEED,

@@ -25,6 +25,22 @@ export class SqlStore {
     return player;
   }
 
+  async getPlayerWithRevision(uuid) {
+    const userData = await this.getPlayer(uuid);
+    return userData ? { userData, revision: this.playerSnapshots.get(userData) } : null;
+  }
+
+  async compareAndSwapPlayer(uuid, revision, userData) {
+    const serialized = JSON.stringify(userData);
+    const result = await this.db.prepare(
+      `UPDATE players SET data = ?, version = ?, updated_at = ?
+       WHERE uuid = ? AND data = ?`,
+    ).bind(serialized, Number(userData.version ?? 3), Math.floor(Date.now() / 1000), uuid, revision).run();
+    if (!result?.meta?.changes) return false;
+    this.playerSnapshots.set(userData, serialized);
+    return true;
+  }
+
   async savePlayer(uuid, userData) {
     const now = Math.floor(Date.now() / 1000);
     const version = Number(userData.version ?? 3);

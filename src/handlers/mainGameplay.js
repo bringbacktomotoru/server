@@ -2,7 +2,7 @@
  * Costumes, Work, Production, Furniture Layout, and Room Character handlers.
  */
 
-import { FIRST_COSTUME_IDS, MAIN_CMD, RESPONSE_ERROR_OTHERS, RESPONSE_INCOMPLETE } from "../constants.js";
+import { FIRST_COSTUME_IDS, MAIN_CMD, RESPONSE_ERROR_OTHERS, RESPONSE_INCOMPLETE, RESPONSE_UNAVAILABLE } from "../constants.js";
 import {
   addGm,
   allocUid,
@@ -14,6 +14,8 @@ import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
 import { FURNITURE_PRODUCTION_IDS, FURNITURE_TYPE_13_IDS } from "../domain/furnitureProduction.js";
 import { FURNITURE_SETTINGS } from "../domain/furnitureCatalog.js";
+import { editFurnitureLayout, parseLayoutEdit, parseLayoutRemove, removeFurnitureLayout } from "../domain/furnitureLayout.js";
+import { purchasePlacedFurniture } from "../domain/layoutPurchase.js";
 import {
   WORK_ACTIONS,
   WORK_CHARACTERS,
@@ -74,17 +76,21 @@ function pickWorkReward(setting, rewardData) {
   return available.find(({ r }) => (roll -= r[3]) < 0) ?? available[available.length - 1];
 }
 
-function extractFurnitureId(params) {
-  if (params && typeof params === "object" && !Array.isArray(params)) {
-    const raw = params.furniture_id ?? params.shop_id ?? 8401;
-    const n = Math.trunc(Number(raw));
-    return Number.isFinite(n) ? n : 8401;
+async function mutateLayout(cmd, { store, uid, config }, mutate) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let loaded = await store.getPlayerWithRevision(uid);
+    if (!loaded) {
+      await loadOrCreateUser(store, uid, { debug: config.debugMode });
+      loaded = await store.getPlayerWithRevision(uid);
+    }
+    if (!loaded) break;
+    const result = mutate(loaded.userData);
+    if (!result) return makeMainResponse(cmd, null, RESPONSE_ERROR_OTHERS);
+    if (result.unchanged || await store.compareAndSwapPlayer(uid, loaded.revision, result.userData)) {
+      return makeMainResponse(cmd, result.data);
+    }
   }
-  if (Array.isArray(params) && params.length > 0) {
-    const n = Math.trunc(Number(params[0]));
-    return Number.isFinite(n) ? n : 8401;
-  }
-  return 8401;
+  return makeMainResponse(cmd, null, RESPONSE_UNAVAILABLE);
 }
 
 export function registerGameplayHandlers() {
@@ -568,53 +574,35 @@ export function registerGameplayHandlers() {
   });
 
   // ---- Furniture & Room Layout ----
-  registerMain(MAIN_CMD.LAYOUT_EDIT, async () => makeMainResponse(MAIN_CMD.LAYOUT_EDIT));
-  registerMain(MAIN_CMD.LAYOUT_REMOVE, async () => makeMainResponse(MAIN_CMD.LAYOUT_REMOVE));
+  registerMain(MAIN_CMD.LAYOUT_EDIT, async (context) => {
+    const request = parseLayoutEdit(context.params);
+    if (!request) return makeMainResponse(MAIN_CMD.LAYOUT_EDIT, null, RESPONSE_ERROR_OTHERS);
+    return mutateLayout(MAIN_CMD.LAYOUT_EDIT, context, (userData) =>
+      editFurnitureLayout(userData, request) ? { userData } : null,
+    );
+  });
 
-  registerMain(MAIN_CMD.LAYOUT_BUY, async ({ store, params, uid, config }) => {
-    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    const now = gameServerTime();
-    const buyUid = allocUid(ud);
-    const furnId = extractFurnitureId(params);
-    if (!Array.isArray(ud.furnitures)) ud.furnitures = [];
-    if (ud.furnitures.length < 1000) {
-      ud.furnitures.push({
-        furniture_id: furnId,
-        uid: buyUid,
-        exp: 0,
-        level: 1,
-        current_view_index: 0,
-        product_type: 0,
-        room_id: 1,
-      });
-    }
-    await store.savePlayer(uid, ud);
-    return makeMainResponse(MAIN_CMD.LAYOUT_BUY, {
-      buy_uid: buyUid,
-      deliver_start_time: now,
-      product_time: 180,
+  registerMain(MAIN_CMD.LAYOUT_REMOVE, async (context) => {
+    const request = parseLayoutRemove(context.params);
+    if (!request) return makeMainResponse(MAIN_CMD.LAYOUT_REMOVE, null, RESPONSE_ERROR_OTHERS);
+    return mutateLayout(MAIN_CMD.LAYOUT_REMOVE, context, (userData) => {
+      const result = removeFurnitureLayout(userData, request);
+      return result ? { userData, unchanged: result === "unchanged" } : null;
     });
   });
 
-  registerMain(MAIN_CMD.LAYOUT_BUY_NO_DELIVER, async ({ store, params, uid, config }) => {
-    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    const buyUid = allocUid(ud);
-    const furnId = extractFurnitureId(params);
-    if (!Array.isArray(ud.furnitures)) ud.furnitures = [];
-    if (ud.furnitures.length < 1000) {
-      ud.furnitures.push({
-        furniture_id: furnId,
-        uid: buyUid,
-        exp: 0,
-        level: 1,
-        current_view_index: 0,
-        product_type: 0,
-        room_id: 1,
-      });
-    }
-    await store.savePlayer(uid, ud);
-    return makeMainResponse(MAIN_CMD.LAYOUT_BUY_NO_DELIVER, { buy_uid: buyUid });
-  });
+  for (const cmd of [MAIN_CMD.LAYOUT_BUY, MAIN_CMD.LAYOUT_BUY_NO_DELIVER]) {
+    registerMain(cmd, async (context) => mutateLayout(cmd, context, (userData) => {
+      const purchase = purchasePlacedFurniture(userData, context.params);
+      if (!purchase) return null;
+      const data = { buy_uid: purchase.buyUid };
+      if (cmd === MAIN_CMD.LAYOUT_BUY) {
+        data.deliver_start_time = gameServerTime();
+        data.product_time = 180;
+      }
+      return { data, userData: purchase.userData };
+    }));
+  }
 
   // ---- Room Characters ----
   const roomSlotAt = (ud, index) =>

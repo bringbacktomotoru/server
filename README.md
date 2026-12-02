@@ -41,7 +41,10 @@ curl --fail http://127.0.0.1:18880/health
 2. From this checkout, run `node scripts/sync-assets.mjs ../tools/.cache/sxr` (adjust the path if your tools checkout has a different name). The bundles are served from `public/dl/` and are not part of this repository.
 3. With the server running on port `18880`, run `adb reverse tcp:18880 tcp:18880` and launch the `online-test` APK on the device connected through ADB.
 
-The default manifest matches the base APK's bundles. If you serve patched bundles, configure a matching manifest.
+The default manifest matches the base APK's bundles. To serve a different matching
+set in the standalone Node adapter, set `PKG_MANIFEST_FILE` to its `pkg.json` and
+`PUBLIC_DIR` to the directory containing `dl/`. To prepare both from an existing
+APK, run `python scripts/prepare-apk-assets.py --help`.
 
 ## Architecture and runtimes
 

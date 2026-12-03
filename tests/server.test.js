@@ -126,16 +126,41 @@ function consumeUserdataArray(datas) {
     get();
   }
 
-  // 10. GachaData
-  expect(get()).toBe(0);
+  // 10. GachaData (6 ints per entry)
+  const gachaNum = get();
+  parsed.gacha_data = [];
+  for (let i = 0; i < gachaNum; i++) {
+    parsed.gacha_data.push({
+      gacha_version: get(),
+      id: get(),
+      count: get(),
+      limit_count: get(),
+      limit_last_time: get(),
+      step_last_time: get(),
+    });
+  }
 
   // 11. End tutorial IDs
   const tutNum = get();
   parsed.end_tutorial_ids = [];
   for (let i = 0; i < tutNum; i++) parsed.end_tutorial_ids.push(get());
 
-  // 12. Costume requests
-  expect(get()).toBe(0);
+  // 12. Costume requests (UserData.sk.sq:1712-1721, 6 ints per CostumeRequestData)
+  const reqGroupNum = get();
+  parsed.costume_requests = [];
+  for (let i = 0; i < reqGroupNum; i++) {
+    const crdLen = get();
+    for (let j = 0; j < crdLen; j++) {
+      parsed.costume_requests.push({
+        id: get(),
+        costume_id: get(),
+        start_time: get(),
+        target_id: get(),
+        state: get(),
+        event_index: get(),
+      });
+    }
+  }
 
   // 13. Mails
   expect(get()).toBe(0);
@@ -308,15 +333,27 @@ describe("Tomoserver E2E protocol & handlers", () => {
     expect(r.buy_uid).toBeGreaterThanOrEqual(100);
     expect(r.product_time).toBe(180);
 
-    // 5. Execute gacha (6-element JSON array)
+    // 5. Charge RM and execute Aurora gacha (6-element JSON array)
     r = await postEnc(store, env, "/app_kitty/main", {
       sid,
-      cmd: MAIN_CMD.EXECUTE_GACHA,
+      cmd: MAIN_CMD.CHARGE_RM,
       params: {},
       seq: 4,
     });
     expect(r.ret).toBe(RESPONSE_SUCCEED);
-    expect(JSON.parse(r.reward0).length).toBe(6);
+    expect(r.productIds).toBe("com.cyberstep.cssp.rm1");
+
+    r = await postEnc(store, env, "/app_kitty/main", {
+      sid,
+      cmd: MAIN_CMD.EXECUTE_GACHA,
+      params: [1, 0],
+      seq: 5,
+    });
+    expect(r.ret).toBe(RESPONSE_SUCCEED);
+    const gachaReward = JSON.parse(r.reward0);
+    expect(gachaReward.length).toBe(6);
+    expect([4, 5]).toContain(gachaReward[1]);
+    expect(r.reward1).toBeNull();
 
     // 6. End tutorial & communication tap
     r = await postEnc(store, env, "/app_kitty/main", {
@@ -423,7 +460,7 @@ describe("Tomoserver E2E protocol & handlers", () => {
     });
     expect(issue.ret).toBe(RESPONSE_SUCCEED);
     const code = issue.takeover_code;
-    expect(code).toMatch(/^TK[0-9A-F]{8}$/);
+    expect(code).toMatch(/^T[0-9A-F]{8}$/);
 
     // Wrong password
     const badPw = await postEnc(store, prodEnv, "/app_kitty/entrance", {
@@ -480,17 +517,40 @@ describe("Tomoserver E2E protocol & handlers", () => {
     const allCmds = listMainHandlers();
     expect(allCmds.length).toBeGreaterThanOrEqual(75);
 
+    const expectedRejectCmds = new Set([
+      MAIN_CMD.LEVEL_UP_COSTUME,
+      MAIN_CMD.RENTAL_COSTUME,
+      MAIN_CMD.PRODUCT_START,
+      MAIN_CMD.PRODUCT_COMPLETE,
+      MAIN_CMD.PRODUCT_SHORTEN,
+      MAIN_CMD.PRODUCT_LEVELUP_START,
+      MAIN_CMD.PRODUCT_LEVELUP_COMPLETE,
+      MAIN_CMD.LAYOUT_EDIT,
+      MAIN_CMD.LAYOUT_REMOVE,
+      MAIN_CMD.LAYOUT_BUY,
+      MAIN_CMD.LAYOUT_BUY_NO_DELIVER,
+      MAIN_CMD.USE_ONCE_ITEM,
+      MAIN_CMD.USE_BOOST_ITEM,
+      MAIN_CMD.PANELMISSION_RECEIVE_REWARD,
+      MAIN_CMD.ADD_ROOM_CHARA,
+      MAIN_CMD.REMOVE_ROOM_CHARA,
+      MAIN_CMD.CHANGE_ROOM_CHARA,
+      MAIN_CMD.SELL_FURNITURE,
+      MAIN_CMD.SELL_ROOM,
+      MAIN_CMD.SHOP_BUY,
+      MAIN_CMD.UNLOCK_ROOM,
+      MAIN_CMD.EXECUTE_GACHA,
+      MAIN_CMD.EXECUTE_LIMIT_GACHA,
+      MAIN_CMD.EXECUTE_STEP_GACHA,
+      MAIN_CMD.ROOM_BUY,
+      MAIN_CMD.ROOM_SLOT_EDIT,
+      MAIN_CMD.ROOM_SLOT_SELECT,
+      MAIN_CMD.CHARA_MOTION_REWARD,
+    ]);
     for (const cmd of allCmds) {
       const r = await postEnc(store, env, "/app_kitty/main", { sid, cmd, params: {}, seq: 1 });
       expect(r.ret, `unexpected ret for command ${cmd}`).toBe(
-        [MAIN_CMD.PRODUCT_START, MAIN_CMD.PRODUCT_COMPLETE, MAIN_CMD.PRODUCT_SHORTEN,
-          MAIN_CMD.PRODUCT_LEVELUP_START, MAIN_CMD.PRODUCT_LEVELUP_COMPLETE,
-          MAIN_CMD.PANELMISSION_RECEIVE_REWARD].includes(cmd) ||
-           [MAIN_CMD.LAYOUT_EDIT, MAIN_CMD.LAYOUT_REMOVE, MAIN_CMD.LAYOUT_BUY, MAIN_CMD.LAYOUT_BUY_NO_DELIVER,
-             MAIN_CMD.SHOP_BUY, MAIN_CMD.SELL_FURNITURE, MAIN_CMD.ADD_ROOM_CHARA,
-            MAIN_CMD.REMOVE_ROOM_CHARA, MAIN_CMD.CHANGE_ROOM_CHARA].includes(cmd)
-          ? -1
-          : RESPONSE_SUCCEED,
+        expectedRejectCmds.has(cmd) ? -1 : RESPONSE_SUCCEED,
       );
       expect(r.cmd).toBe(cmd);
     }
@@ -696,9 +756,9 @@ describe("Tomoserver E2E protocol & handlers", () => {
       params: { uid: 1 },
       seq: 5,
     });
-    expect(productTap).toMatchObject({ add_gm: 0, bonus_hapiness: 0, bonus_recover_time: -1 });
+    expect(productTap).toMatchObject({ add_gm: 20, bonus_hapiness: 0, bonus_recover_time: -1 });
     const saved = await store.getPlayer("production-player");
-    expect(saved.gmoney).toBe(beforeProductTap.gmoney);
+    expect(saved.gmoney).toBe(beforeProductTap.gmoney + 20);
     expect(saved.furnitures.find((f) => f.uid === 1).product.tapped_num).toBe(1);
 
     const product = saved.furnitures.find((f) => f.uid === 1).product;
@@ -710,8 +770,12 @@ describe("Tomoserver E2E protocol & handlers", () => {
       params: { uid: 1 },
       seq: 6,
     });
-    expect(completed.reward).toEqual([]);
-    expect((await store.getPlayer("production-player")).furnitures.find((f) => f.uid === 1).product.state).toBe(3);
+    expect(completed.reward).toEqual(["[3,0,50,0]", "[12,0,10,1]"]);
+    const afterComplete = await store.getPlayer("production-player");
+    const f1 = afterComplete.furnitures.find((f) => f.uid === 1);
+    expect(f1.product).toBeUndefined();
+    expect(f1.exp).toBe(10);
+    expect(afterComplete.gmoney).toBe(saved.gmoney + 50);
   });
 
   it("levels up furniture only after the Squirrel level-table time and charges its configured costs", async () => {

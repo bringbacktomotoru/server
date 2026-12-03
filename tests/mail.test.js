@@ -41,7 +41,7 @@ describe("mail persistence and client protocol", () => {
     ]);
   });
 
-  it("persists read state and claims attachment once with the client reward tuple", async () => {
+  it("persists read state, credits GM once, replays within 600s without double-credit, and stops after 600s", async () => {
     ensureHandlersRegistered();
     const store = new MemoryStore();
     const mail = {
@@ -49,13 +49,24 @@ describe("mail persistence and client protocol", () => {
       item_kind: 3, item_id: 27, item_amount: 12, item_target_id: 9,
       is_read: false, has_item: true,
     };
-    await store.savePlayer(uid, { version: 3, friend_code: 100000001, mails: [mail] });
+    await store.savePlayer(uid, { version: 3, friend_code: 100000001, gmoney: 5000, mails: [mail] });
 
     await call(store, MAIN_CMD.SET_READ_MAIL_FLAG, 451);
     expect((await store.getPlayer(uid)).mails[0].is_read).toBe(true);
     const claimed = await call(store, MAIN_CMD.RECEIVE_MAIL_ITEM, 451);
     expect(claimed.reward).toBe("[451,3,27,12,9]");
+    expect((await store.getPlayer(uid)).gmoney).toBe(5012);
+
+    // Immediate replay returns the same reward tuple without crediting again.
+    expect((await call(store, MAIN_CMD.RECEIVE_MAIL_ITEM, 451)).reward).toBe("[451,3,27,12,9]");
+    expect((await store.getPlayer(uid)).gmoney).toBe(5012);
+
+    // After the 600s idempotent replay window expires, returns "".
+    const current = await store.getPlayer(uid);
+    current.mails[0].claimed_at -= 601;
+    await store.savePlayer(uid, current);
     expect((await call(store, MAIN_CMD.RECEIVE_MAIL_ITEM, 451)).reward).toBe("");
+
     const saved = (await store.getPlayer(uid)).mails[0];
     expect(saved).toMatchObject({ has_item: false, is_read: true, item_amount: 12, item_id: 27 });
   });

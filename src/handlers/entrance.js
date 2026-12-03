@@ -24,7 +24,9 @@ import {
 import { registerEntrance } from "./registry.js";
 
 const VALID_UUID_RE = /^[a-zA-Z0-9._-]{4,128}$/;
-const VALID_TAKEOVER_CODE_RE = /^TK[0-9A-F]{8}$/;
+// Client AssumptionDialog.sk.sq:677-681 enforces length(code) == 9 ("T" + 8 hex).
+// Also accept legacy 10-char "TK" + 8 hex codes for backwards compatibility.
+const VALID_TAKEOVER_CODE_RE = /^TK?[0-9A-F]{8}$/;
 const MAX_PASSWORD_LENGTH = 128;
 
 export function makeEntranceResponse(cmd, data = null, ret = RESPONSE_SUCCEED) {
@@ -50,7 +52,7 @@ function generateTakeoverCode() {
   for (let i = 0; i < bytes.length; i++) {
     hex += bytes[i].toString(16).padStart(2, "0");
   }
-  return `TK${hex.toUpperCase()}`;
+  return `T${hex.toUpperCase()}`;
 }
 
 export function registerEntranceHandlers() {

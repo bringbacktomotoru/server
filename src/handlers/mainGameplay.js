@@ -6,10 +6,12 @@ import { FIRST_COSTUME_IDS, MAIN_CMD, RESPONSE_ERROR_OTHERS, RESPONSE_INCOMPLETE
 import {
   addGm,
   allocUid,
+  ensureCharacter,
   ensureCostume,
   gameServerTime,
   loadOrCreateUser,
 } from "../domain/userData.js";
+import { RENTAL_COSTUME_SETTINGS } from "../domain/roomCatalog.js";
 import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
 import { FURNITURE_PRODUCTION_IDS, FURNITURE_TYPE_13_IDS } from "../domain/furnitureProduction.js";
@@ -20,6 +22,8 @@ import {
   WORK_ACTIONS,
   WORK_CHARACTERS,
   WORK_SETTINGS,
+  costumeMaxExp,
+  costumeReleaseMotions,
   maxCostumeHealth,
 } from "../domain/workCatalog.js";
 
@@ -153,13 +157,13 @@ export function registerGameplayHandlers() {
       { [work.work_id]: collected },
     );
     const rewardIds = [allocUid(ud), allocUid(ud), allocUid(ud), allocUid(ud)];
-    const roomId = Number(work.room_id ?? 1);
+    const roomId = Math.trunc(Number(work.room_id ?? 1)) || 1;
     addGm(ud, setting.gm + (granted[0] === 3 ? granted[2] : 0));
     costume.exp = Number(costume.exp ?? 0) + (setting.costumeExp ?? 0);
     if (granted[0] === 2) ud.freerm = Number(ud.freerm ?? 0) + granted[2];
     else if (granted[0] === 5) {
       ud.furnitures ??= [];
-      ud.furnitures.push({ furniture_id: granted[1], uid: rewardIds[3], exp: 0, level: 1, current_view_index: 0, product_type: 0, room_id: 1 });
+      ud.furnitures.push({ furniture_id: granted[1], uid: rewardIds[3], exp: 0, level: 1, current_view_index: 0, product_type: 0, room_id: roomId });
     } else if (granted[0] === 9) {
       const characterId = WORK_CHARACTERS[costumeId] ?? Math.floor(costumeId / 1000);
       const character = ud.characters?.find((c) => Number(c.id) === characterId);
@@ -179,7 +183,7 @@ export function registerGameplayHandlers() {
       reward0: JSON.stringify([rewardIds[0], 11, costumeId, setting.costumeExp ?? 0, costumeId]),
       reward1: JSON.stringify([rewardIds[1], 13, roomId, setting.roomExp ?? 0, roomId]),
       reward2: JSON.stringify([rewardIds[2], 3, 0, setting.gm, 0]),
-      reward3: JSON.stringify([rewardIds[3], granted[0], granted[1], granted[2], granted[0] === 5 ? rewardIds[3] : 0]),
+      reward3: JSON.stringify([rewardIds[3], granted[0], granted[1], granted[2], granted[0] === 5 ? roomId : 0]),
     });
   });
 
@@ -224,18 +228,33 @@ export function registerGameplayHandlers() {
   registerMain(MAIN_CMD.LEVEL_UP_COSTUME, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     const cosId = extractIntParam(params, "costume_id", -1);
-    let newLevel = 2;
-    if (cosId >= 0) {
-      for (const c of ud.costumes ?? []) {
-        if (c.id === cosId) {
-          c.level = Math.trunc(Number(c.level ?? 1)) + 1;
-          newLevel = c.level;
-          break;
-        }
-      }
-      await store.savePlayer(uid, ud);
+    const costume = workCostume(ud, cosId);
+    if (!costume) {
+      return makeMainResponse(MAIN_CMD.LEVEL_UP_COSTUME, { costume_level: 0 }, RESPONSE_ERROR_OTHERS);
     }
-    return makeMainResponse(MAIN_CMD.LEVEL_UP_COSTUME, { costume_level: newLevel });
+    const startLevel = Math.trunc(Number(costume.level ?? 1));
+    let exp = Math.trunc(Number(costume.exp ?? 0));
+    let maxExp = costumeMaxExp(costume.id, startLevel);
+    if (maxExp < 0 || exp < maxExp) {
+      return makeMainResponse(MAIN_CMD.LEVEL_UP_COSTUME, { costume_level: 0 }, RESPONSE_ERROR_OTHERS);
+    }
+    let levelsGained = 0;
+    const motions = Array.isArray(costume.motions) ? [...costume.motions] : [];
+    while (maxExp >= 0 && exp >= maxExp) {
+      levelsGained += 1;
+      exp -= maxExp;
+      const nextLevel = startLevel + levelsGained;
+      for (const motionId of costumeReleaseMotions(nextLevel)) {
+        if (!motions.includes(motionId)) motions.push(motionId);
+      }
+      maxExp = costumeMaxExp(costume.id, nextLevel);
+    }
+    costume.level = startLevel + levelsGained;
+    costume.exp = exp;
+    costume.health = maxCostumeHealth(costume.id, costume.level);
+    costume.motions = motions;
+    await store.savePlayer(uid, ud);
+    return makeMainResponse(MAIN_CMD.LEVEL_UP_COSTUME, { costume_level: levelsGained });
   });
 
   registerMain(MAIN_CMD.PAT_COSTUME, async ({ store, params, uid, config }) => {
@@ -254,20 +273,93 @@ export function registerGameplayHandlers() {
     return makeMainResponse(MAIN_CMD.PAT_COSTUME);
   });
 
-  registerMain(MAIN_CMD.RENTAL_COSTUME, async () => {
+  registerMain(MAIN_CMD.RENTAL_COSTUME, async ({ store, params, uid, config }) => {
+    const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+    const cosId = Array.isArray(params)
+      ? Math.trunc(Number(params[0]))
+      : extractIntParam(params, "costume_id", -1);
+    const rentalId = Array.isArray(params)
+      ? Math.trunc(Number(params[1]))
+      : extractIntParam(params, "rental_id", -1);
+    const rawPrice = Array.isArray(params)
+      ? Math.trunc(Number(params[2]))
+      : extractIntParam(params, "rental_price", -1);
+    const rentalSetting = RENTAL_COSTUME_SETTINGS[rentalId];
+    if (!Number.isSafeInteger(cosId) || cosId <= 0 || !Number.isSafeInteger(rentalId) || rentalId <= 0) {
+      return makeMainResponse(MAIN_CMD.RENTAL_COSTUME, null, RESPONSE_ERROR_OTHERS);
+    }
+    const price = rentalSetting ? rentalSetting.price : Math.max(0, rawPrice);
+    const duration = rentalSetting ? rentalSetting.time : 3600;
+    if (!Number.isSafeInteger(price) || price < 0 || Math.trunc(Number(ud.gmoney ?? 0)) < price) {
+      return makeMainResponse(MAIN_CMD.RENTAL_COSTUME, null, RESPONSE_ERROR_OTHERS);
+    }
     const now = gameServerTime();
+    const timeLimit = now + duration;
+    addGm(ud, -price);
+    const charaId = WORK_CHARACTERS[cosId] ?? Math.floor(cosId / 1000);
+    const character = ensureCharacter(ud, charaId);
+    if (character) {
+      if (!character.rentals || typeof character.rentals !== "object") character.rentals = {};
+      character.rentals[String(cosId)] = { id: rentalId, time_limit: timeLimit };
+    }
+    await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.RENTAL_COSTUME, {
-      time_limit: now + 3600,
+      time_limit: timeLimit,
       server_time: now,
     });
   });
 
-  registerMain(MAIN_CMD.COSTUMEREQUEST_RECIEVE, async () =>
-    makeMainResponse(MAIN_CMD.COSTUMEREQUEST_RECIEVE),
-  );
-  registerMain(MAIN_CMD.COSTUMEREQUEST_TIMEOUT, async () =>
-    makeMainResponse(MAIN_CMD.COSTUMEREQUEST_TIMEOUT),
-  );
+  registerMain(MAIN_CMD.COSTUMEREQUEST_RECIEVE, async ({ store, params, uid, config }) => {
+    if (params && typeof params === "object" && !Array.isArray(params)) {
+      const costumeId = Math.trunc(Number(params.costume_id));
+      const questId = Math.trunc(Number(params.quest_id));
+      const eventIndex = Math.trunc(Number(params.event_index ?? -1));
+      if (Number.isSafeInteger(costumeId) && costumeId > 0 && Number.isSafeInteger(questId) && questId > 0) {
+        const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+        if (!Array.isArray(ud.costume_requests)) ud.costume_requests = [];
+        const entry = {
+          id: questId,
+          costume_id: costumeId,
+          start_time: gameServerTime(),
+          target_id: -1,
+          state: 2,
+          event_index: Number.isFinite(eventIndex) ? eventIndex : -1,
+        };
+        const existingIdx = ud.costume_requests.findIndex(
+          (r) => Number(r.costume_id) === costumeId && Number(r.id) === questId,
+        );
+        if (existingIdx >= 0) ud.costume_requests[existingIdx] = entry;
+        else ud.costume_requests.push(entry);
+        await store.savePlayer(uid, ud);
+      }
+    }
+    return makeMainResponse(MAIN_CMD.COSTUMEREQUEST_RECIEVE);
+  });
+
+  registerMain(MAIN_CMD.COSTUMEREQUEST_TIMEOUT, async ({ store, params, uid, config }) => {
+    if (
+      params &&
+      typeof params === "object" &&
+      !Array.isArray(params) &&
+      Array.isArray(params.costume_ids) &&
+      Array.isArray(params.request_ids)
+    ) {
+      const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
+      if (Array.isArray(ud.costume_requests) && ud.costume_requests.length > 0) {
+        const pairs = new Set();
+        const len = Math.min(params.costume_ids.length, params.request_ids.length, 50);
+        for (let i = 0; i < len; i++) {
+          pairs.add(`${Math.trunc(Number(params.costume_ids[i]))}:${Math.trunc(Number(params.request_ids[i]))}`);
+        }
+        const before = ud.costume_requests.length;
+        ud.costume_requests = ud.costume_requests.filter(
+          (r) => !pairs.has(`${Math.trunc(Number(r.costume_id))}:${Math.trunc(Number(r.id))}`),
+        );
+        if (ud.costume_requests.length !== before) await store.savePlayer(uid, ud);
+      }
+    }
+    return makeMainResponse(MAIN_CMD.COSTUMEREQUEST_TIMEOUT);
+  });
   registerMain(MAIN_CMD.COSTUMEREQUEST_FIRST, async () =>
     makeMainResponse(MAIN_CMD.COSTUMEREQUEST_FIRST),
   );
@@ -336,13 +428,25 @@ export function registerGameplayHandlers() {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     const producerUid = extractIntParam(params, "uid", -1);
     const furniture = findFurniture(ud, producerUid);
-    if (furniture?.product?.type !== 1 ||
-        gameServerTime() < furniture.product.start_time + furniture.product.product_time) {
+    const product = furniture?.product;
+    if (
+      product?.type !== 1 ||
+      (product.state !== 3 && gameServerTime() < product.start_time + product.product_time)
+    ) {
       return makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, null, -1);
     }
-    furniture.product.state = 3;
+    const rewardGm = 50;
+    const rewardExp = 10;
+    furniture.exp = Math.trunc(Number(furniture.exp ?? 0)) + rewardExp;
+    addGm(ud, rewardGm);
+    delete furniture.product;
     await store.savePlayer(uid, ud);
-    return makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, { reward: [] });
+    return makeMainResponse(MAIN_CMD.PRODUCT_COMPLETE, {
+      reward: [
+        JSON.stringify([3, 0, rewardGm, 0]),
+        JSON.stringify([12, 0, rewardExp, producerUid]),
+      ],
+    });
   });
 
   registerMain(MAIN_CMD.PRODUCT_LEVELUP_START, async ({ store, params, uid, config }) => {
@@ -520,6 +624,7 @@ export function registerGameplayHandlers() {
     const producerUid = extractIntParam(params, "uid", -1);
     const furniture = findFurniture(ud, producerUid);
     const product = furniture?.product;
+    let addGmAmount = 0;
     if (product?.type === 1 && product.state === 2) {
       const setting = PRODUCTION_SETTINGS[product.id];
       if (
@@ -530,11 +635,13 @@ export function registerGameplayHandlers() {
       ) {
         product.tapped_num++;
         product.pool_tap_num++;
+        addGmAmount = 20;
+        addGm(ud, addGmAmount);
         await store.savePlayer(uid, ud);
       }
     }
     return makeMainResponse(MAIN_CMD.PRODUCT_TAP, {
-      add_gm: 0,
+      add_gm: addGmAmount,
       bonus_hapiness: 0,
       bonus_recover_time: -1,
     });
@@ -655,6 +762,21 @@ export function registerGameplayHandlers() {
     return charas.some((chara, index) => chara === undefined || charas.indexOf(chara) !== index);
   };
 
+  const calcRecoverHealth = (costume, now) => {
+    const closetTime = Number(costume?.closet_time ?? -1);
+    const recoverTime = Number(costume?.recover_health_time ?? 0);
+    const recoverValue = Number(costume?.recover_health_value ?? 0);
+    if (!costume || closetTime < 0 || recoverTime <= 0 || recoverValue <= 0 || now <= closetTime) {
+      return 0;
+    }
+    const raw = Math.floor((now - closetTime) / recoverTime) * recoverValue;
+    const maxHp = maxCostumeHealth(costume.id, costume.level);
+    const curHp = Math.trunc(Number(costume.health ?? maxHp));
+    const gain = Math.max(0, Math.min(maxHp - curHp, raw));
+    if (gain > 0) costume.health = curHp + gain;
+    return gain;
+  };
+
   registerMain(MAIN_CMD.ADD_ROOM_CHARA, async ({ store, uid, params, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     let slot, ids;
@@ -686,16 +808,19 @@ export function registerGameplayHandlers() {
     ) {
       return makeMainResponse(MAIN_CMD.ADD_ROOM_CHARA, { recover_health: 0 }, RESPONSE_ERROR_OTHERS);
     }
+    const now = gameServerTime();
+    let recovered = 0;
     const residents = existing;
     for (const id of ids) {
       if (!residents.includes(id)) residents.push(id);
       ensureCostume(ud, id);
       const costume = ud.costumes.find((item) => Number(item.id) === id);
+      recovered += calcRecoverHealth(costume, now);
       costume.closet_time = -1;
     }
     slot.reside_charas = residents;
     await store.savePlayer(uid, ud);
-    return makeMainResponse(MAIN_CMD.ADD_ROOM_CHARA, { recover_health: 0 });
+    return makeMainResponse(MAIN_CMD.ADD_ROOM_CHARA, { recover_health: recovered });
   });
 
   registerMain(MAIN_CMD.REMOVE_ROOM_CHARA, async ({ store, uid, params, config }) => {
@@ -739,14 +864,17 @@ export function registerGameplayHandlers() {
       if (costume) costume.closet_time = closetTime;
     }
     slot.reside_charas = remaining.concat(added);
+    const recoveredList = [];
     for (const id of added) {
       ensureCostume(ud, id);
-      ud.costumes.find((item) => Number(item.id) === id).closet_time = -1;
+      const costume = ud.costumes.find((item) => Number(item.id) === id);
+      recoveredList.push(calcRecoverHealth(costume, closetTime));
+      costume.closet_time = -1;
     }
     await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.CHANGE_ROOM_CHARA, {
       closet_time: closetTime,
-      recover_health: JSON.stringify(added.map(() => 0)),
+      recover_health: JSON.stringify(recoveredList),
     });
   });
 }

@@ -5591,3 +5591,44 @@ export function maxCostumeHealth(costumeId, level = 1) {
   const table = COSTUME_HEALTH_VALUES[WORK_HEALTH_TABLES[costumeId] ?? 0];
   return table[Math.max(1, Math.min(20, Math.trunc(Number(level) || 1))) - 1];
 }
+
+// Derived from game/game/squirrel/project/conf/costume_exp.conf.sq
+export const COSTUME_EXP_TABLES = Object.freeze([
+  Object.freeze([2, 2, 3, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 12, 13]),
+  Object.freeze([4, 4, 4, 5, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 12, 13]),
+]);
+
+// The 11 default character costumes with exp_table_id = 0 in costumes.conf.sq; all others use 1.
+const COSTUME_EXP_TABLE_ZERO_IDS = new Set([
+  109001, 108002, 111101, 101102, 108003, 106103, 101004, 102104, 112105, 108007, 109107,
+]);
+
+export function costumeMaxExp(costumeId, level = 1) {
+  const tableId = COSTUME_EXP_TABLE_ZERO_IDS.has(Number(costumeId)) ? 0 : 1;
+  const table = COSTUME_EXP_TABLES[tableId];
+  const idx = Math.trunc(Number(level)) - 1;
+  if (idx < 0 || idx >= table.length) return -1;
+  return table[idx];
+}
+
+// Derived from game/game/squirrel/project/conf/release_motions.conf.sq (motion_table_id = 1 across all 289 costumes).
+export const RELEASE_MOTIONS_BY_LEVEL = Object.freeze({
+  1: Object.freeze([25, 26, 27, 28, 29]),
+  2: Object.freeze([1, 8, 4, 16, 17]),
+  3: Object.freeze([14, 24, 6, 5]),
+  4: Object.freeze([2, 18, 22]),
+  5: Object.freeze([12, 13]),
+  6: Object.freeze([10]),
+  7: Object.freeze([19]),
+  8: Object.freeze([3]),
+  10: Object.freeze([9]),
+  12: Object.freeze([11]),
+  14: Object.freeze([20]),
+  16: Object.freeze([30]),
+  18: Object.freeze([7]),
+  20: Object.freeze([21]),
+});
+
+export function costumeReleaseMotions(level) {
+  return RELEASE_MOTIONS_BY_LEVEL[Math.trunc(Number(level))] ?? [];
+}

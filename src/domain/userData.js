@@ -4,7 +4,7 @@
  */
 
 import { ALL_TUTORIAL_IDS, EPOCH_201511 } from "../constants.js";
-import { maxCostumeHealth } from "./workCatalog.js";
+import { WORK_CHARACTERS, maxCostumeHealth } from "./workCatalog.js";
 
 const encoder = new TextEncoder();
 
@@ -183,6 +183,23 @@ export function addGm(ud, delta) {
   }
 }
 
+export function ensureCharacter(ud, charaId) {
+  const id = toInt(charaId, -1);
+  if (id <= 0) return null;
+  if (!Array.isArray(ud.characters)) ud.characters = [];
+  let ch = ud.characters.find((c) => toInt(c.id) === id);
+  if (!ch) {
+    ch = {
+      id,
+      received_motion_reward_index: -1,
+      motions: [5, 9, 10],
+      rentals: {},
+    };
+    ud.characters.push(ch);
+  }
+  return ch;
+}
+
 export function ensureCostume(ud, costumeId) {
   if (!Array.isArray(ud.costumes)) ud.costumes = [];
   if (!ud.costumes.some((c) => toInt(c.id) === costumeId)) {
@@ -198,6 +215,8 @@ export function ensureCostume(ud, costumeId) {
       motions: [],
     });
   }
+  const charaId = WORK_CHARACTERS[costumeId];
+  if (charaId !== undefined) ensureCharacter(ud, charaId);
 }
 
 function toInt(val, fallback = 0) {
@@ -356,16 +375,49 @@ export function serializeUserdata(ud) {
     out.push(toInt(k), toInt(v));
   }
 
-  // 10. GachaData list
-  out.push(0);
+  // 10. GachaData list (GachaData.sk.sq:23-32)
+  const gachaList = Array.isArray(ud.gacha_data) ? ud.gacha_data : [];
+  out.push(gachaList.length);
+  for (const g of gachaList) {
+    out.push(
+      toInt(g.gacha_version, 1),
+      toInt(g.id, 0),
+      toInt(g.count, 0),
+      toInt(g.limit_count, 0),
+      toInt(g.limit_last_time, -1),
+      toInt(g.step_last_time, -1),
+    );
+  }
 
   // 11. End tutorial IDs
   const endTuts = Array.isArray(ud.end_tutorial_ids) ? ud.end_tutorial_ids : [];
   out.push(endTuts.length);
   for (const tid of endTuts) out.push(toInt(tid));
 
-  // 12. CostumeRequestData list
-  out.push(0);
+  // 12. CostumeRequestData list (UserData.sk.sq:1712-1721 & CostumeRequestData.sk.sq:13-23)
+  const rawRequests = Array.isArray(ud.costume_requests) ? ud.costume_requests : [];
+  const requestGroups = new Map();
+  for (const req of rawRequests) {
+    if (!req || typeof req !== "object") continue;
+    const cid = toInt(req.costume_id, -1);
+    if (cid <= 0) continue;
+    if (!requestGroups.has(cid)) requestGroups.set(cid, []);
+    requestGroups.get(cid).push(req);
+  }
+  out.push(requestGroups.size);
+  for (const group of requestGroups.values()) {
+    out.push(group.length);
+    for (const r of group) {
+      out.push(
+        toInt(r.id, -1),
+        toInt(r.costume_id, -1),
+        toInt(r.start_time, -1),
+        toInt(r.target_id, -1),
+        toInt(r.state, 1),
+        toInt(r.event_index, -1),
+      );
+    }
+  }
 
   // 13. MailData (176.sk.sq / MailData.sk.sq: 11 fields)
   const mails = Array.isArray(ud.mails) ? ud.mails : [];

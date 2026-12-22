@@ -2,7 +2,7 @@
  * Items, Happiness, Panel Missions, Replies, Ad Video, Shop, Rooms, Gacha, IAP, Mail, Motions & Capture handlers.
  */
 
-import { MAIN_CMD, RESPONSE_ERROR_OTHERS } from "../constants.js";
+import { EPOCH_201511, MAIN_CMD, RESPONSE_ERROR_OTHERS } from "../constants.js";
 import {
   addGm,
   allocUid,
@@ -14,6 +14,7 @@ import { extractIntParam, makeMainResponse } from "./mainSession.js";
 import { registerMain } from "./registry.js";
 import { SHOP_SETTINGS } from "../domain/shopCatalog.js";
 import { FURNITURE_SETTINGS } from "../domain/furnitureCatalog.js";
+import { FURNITURE_PRODUCTION_IDS, maxTapsForProduction } from "../domain/furnitureProduction.js";
 import {
   cryptoRandomIndex,
   isOtherDay,
@@ -175,6 +176,12 @@ function roomTapHappiness(ud) {
   return total;
 }
 
+function utcDayNumber(serverTimeSec) {
+  const t = Math.trunc(Number(serverTimeSec));
+  if (!Number.isFinite(t) || t <= 0) return -1;
+  return Math.floor((t + EPOCH_201511) / 86400);
+}
+
 function recomputePanelAllCleared(pm) {
   if (!pm?.missions?.length) return;
   pm.all_cleared = pm.missions.every(
@@ -285,27 +292,45 @@ export function registerShopSocialHandlers() {
 
   registerMain(MAIN_CMD.ADD_POOL_HAPINESS, async ({ store, params, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    // GameSession.sendPoolHapiness sends parallel furniture_uids/tap_nums
-    // arrays. ProductionManager uses uid -1 for room-furniture taps; the
-    // client pays addFurnitureTapHapinessRate() GM for those taps locally.
-    // Mirror that rule server-side so the authoritative balance is persisted.
+    // GameSession.sendPoolHapiness sends parallel furniture_uids/tap_nums arrays:
+    //  - uid === -1: furniture attract taps, paying max(1, floor(tap_hapiness / 10)) GM/tap
+    //  - uid > 0:    heart balloon taps on a producer furniture, paying tap_hapiness GM/tap,
+    //                capped by sum(ProductionSetting.tap_nums) for its production_id (default 30).
     const furnitureUids = Array.isArray(params?.furniture_uids) ? params.furniture_uids : [];
     const tapNums = Array.isArray(params?.tap_nums) ? params.tap_nums : [];
-    const roomTapCount = Math.min(furnitureUids.length, tapNums.length, 50) > 0
-      ? furnitureUids.slice(0, 50).reduce((total, rawUid, index) => {
-          const taps = Number(tapNums[index]);
-          return Number(rawUid) === -1 && Number.isSafeInteger(taps) && taps > 0
-            ? total + taps
-            : total;
-        }, 0)
-      : 0;
-    if (roomTapCount > 0 && Number.isSafeInteger(roomTapCount)) {
+    const limit = Math.min(furnitureUids.length, tapNums.length, 50);
+    if (limit > 0) {
       const tapHappiness = roomTapHappiness(ud);
-      const rewardPerTap = Math.max(1, Math.trunc(tapHappiness / 10));
-      const payout = roomTapCount * rewardPerTap;
+      const attractGmPerTap = Math.max(1, Math.trunc(tapHappiness / 10));
+      const furnitureByUid = new Map(
+        (ud.furnitures ?? []).map((f) => [Number(f.uid), f]),
+      );
+      const remainingCapByUid = new Map();
+      let payout = 0;
+      for (let i = 0; i < limit; i++) {
+        const rawUid = Number(furnitureUids[i]);
+        const taps = Number(tapNums[i]);
+        if (!Number.isSafeInteger(rawUid) || !Number.isSafeInteger(taps) || taps <= 0) continue;
+        if (rawUid === -1) {
+          payout += taps * attractGmPerTap;
+        } else if (rawUid > 0) {
+          const furniture = furnitureByUid.get(rawUid);
+          if (!furniture) continue;
+          let cap = remainingCapByUid.get(rawUid);
+          if (cap === undefined) {
+            const prodId =
+              furniture.product?.id ?? FURNITURE_PRODUCTION_IDS.get(Number(furniture.furniture_id));
+            cap = maxTapsForProduction(prodId, 30);
+          }
+          const appliedTaps = Math.min(taps, cap);
+          remainingCapByUid.set(rawUid, cap - appliedTaps);
+          payout += appliedTaps * tapHappiness;
+        }
+      }
       const balance = Number(ud.gmoney);
       const roomBalance = Number(ud.room_edits?.[0]?.gmoney);
       if (
+        payout > 0 &&
         Number.isSafeInteger(payout) &&
         Number.isSafeInteger(balance) &&
         balance >= 0 &&
@@ -438,11 +463,10 @@ export function registerShopSocialHandlers() {
     const panelDef = PANEL_MISSION_DEFS[pmid];
     const unlockedPanelId = panelDef?.nextPanelId ?? -1;
     if (pm.received_reward) {
-      const replayPayload = {
-        reward: "[]",
-        new_panel_mission_ids: "[]",
-      };
-      if (unlockedPanelId > 0) replayPayload.set_panel_mission_id = unlockedPanelId;
+      const replayPayload =
+        unlockedPanelId > 0
+          ? { new_panel_mission_ids: "[]", set_panel_mission_id: unlockedPanelId }
+          : {};
       return makeMainResponse(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, replayPayload);
     }
     pm.received_reward = true;
@@ -464,11 +488,13 @@ export function registerShopSocialHandlers() {
       }
     }
     await store.savePlayer(uid, ud);
-    const responsePayload = {
-      reward: "[]",
-      new_panel_mission_ids: JSON.stringify(newPanelIds),
-    };
-    if (unlockedPanelId > 0) responsePayload.set_panel_mission_id = unlockedPanelId;
+    const responsePayload =
+      unlockedPanelId > 0
+        ? {
+            new_panel_mission_ids: JSON.stringify(newPanelIds),
+            set_panel_mission_id: unlockedPanelId,
+          }
+        : {};
     return makeMainResponse(MAIN_CMD.PANELMISSION_RECEIVE_REWARD, responsePayload);
   });
 
@@ -508,9 +534,16 @@ export function registerShopSocialHandlers() {
   registerMain(MAIN_CMD.RECIEVE_AD_VIDEO_REWARD, async ({ store, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
     const now = gameServerTime();
+    const lastDay = utcDayNumber(ud.last_ad_video_watch_time ?? 0);
+    const currentDay = utcDayNumber(now);
+    const currentCount =
+      lastDay === currentDay ? Math.max(0, Math.trunc(Number(ud.ad_video_watch_count ?? 0))) : 0;
+    if (currentCount >= 5) {
+      return makeMainResponse(MAIN_CMD.RECIEVE_AD_VIDEO_REWARD, null, RESPONSE_ERROR_OTHERS);
+    }
     ud.last_ad_video_watch_time = now;
-    ud.ad_video_watch_count = Math.trunc(Number(ud.ad_video_watch_count ?? 0)) + 1;
-    addGm(ud, 100);
+    ud.ad_video_watch_count = currentCount + 1;
+    ud.freerm = Math.trunc(Number(ud.freerm ?? 0)) + 100;
     await store.savePlayer(uid, ud);
     return makeMainResponse(MAIN_CMD.RECIEVE_AD_VIDEO_REWARD, { last_time: now });
   });
@@ -862,7 +895,9 @@ export function registerShopSocialHandlers() {
     if (totalRm > 0) {
       ud.freerm = Math.trunc(Number(ud.freerm ?? 100)) + totalRm;
     }
-    await store.savePlayer(uid, ud);
+    if (addRoom > 0 || totalRm > 0) {
+      await store.savePlayer(uid, ud);
+    }
     return makeMainResponse(MAIN_CMD.CHARGE_RM, {
       add_room: addRoom,
       add_rm: info.add_rm ?? 100,
@@ -1043,8 +1078,7 @@ export function registerShopSocialHandlers() {
 
   registerMain(MAIN_CMD.RECEIVE_NEW_MAIL, async ({ store, uid, config }) => {
     const { ud } = await loadOrCreateUser(store, uid, { debug: config.debugMode });
-    const mails = mailListForWire(getMails(ud));
-    await store.savePlayer(uid, ud);
+    const mails = mailListForWire(Array.isArray(ud.mails) ? ud.mails : []);
     return makeMainResponse(MAIN_CMD.RECEIVE_NEW_MAIL, { mails });
   });
   registerMain(MAIN_CMD.SET_READ_MAIL_FLAG, async ({ store, params, uid, config }) => {

@@ -134,9 +134,10 @@ export class SqlStore {
 
   async saveReport(uuid, cmd, payload) {
     const now = Math.floor(Date.now() / 1000);
+    const serialized = typeof payload === "string" ? payload : JSON.stringify(payload);
     await this.db
       .prepare("INSERT INTO client_reports (uuid, cmd, payload, created_at) VALUES (?, ?, ?, ?)")
-      .bind(uuid ?? null, Number.isFinite(cmd) ? cmd : null, JSON.stringify(payload), now)
+      .bind(uuid ?? null, Number.isFinite(cmd) ? cmd : null, serialized, now)
       .run();
   }
 

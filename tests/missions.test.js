@@ -46,6 +46,8 @@ describe("panel mission persistence", () => {
     const first = await reward({ ...ctx, params: { panel_mission_id: 101 } });
     const replay = await reward({ ...ctx, params: { panel_mission_id: 101 } });
     expect(first.ret).toBe(RESPONSE_SUCCEED);
+    expect(first).not.toHaveProperty("reward");
+    expect(replay).not.toHaveProperty("reward");
     expect(JSON.parse(first.new_panel_mission_ids)).toEqual([102]);
     expect(first.set_panel_mission_id).toBe(102);
     expect(replay.new_panel_mission_ids).toBe("[]");
@@ -61,6 +63,20 @@ describe("panel mission persistence", () => {
       params: { panel_mission_id: 101 },
     });
     expect((await store.getPlayer(ctx.uid)).room_edits[0].panel_mission_id).toBe(102);
+
+    // Terminal panel 102 (no next panel) omits reward, new_panel_mission_ids, and set_panel_mission_id
+    const forTerminal = await store.getPlayer(ctx.uid);
+    forTerminal.panel_missions[1].missions.forEach((mission) => { mission.cleared = true; });
+    forTerminal.panel_missions[1].all_cleared = true;
+    await store.savePlayer(ctx.uid, forTerminal);
+    const terminalFirst = await reward({ ...ctx, params: { panel_mission_id: 102 } });
+    const terminalReplay = await reward({ ...ctx, params: { panel_mission_id: 102 } });
+    for (const res of [terminalFirst, terminalReplay]) {
+      expect(res.ret).toBe(RESPONSE_SUCCEED);
+      expect(res).not.toHaveProperty("reward");
+      expect(res).not.toHaveProperty("new_panel_mission_ids");
+      expect(res).not.toHaveProperty("set_panel_mission_id");
+    }
   });
 
   it("completes the opening board from production start, persisted placements, and real taps", async () => {

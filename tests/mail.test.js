@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { serializeUserdata } from "../src/domain/userData.js";
 import { ensureHandlersRegistered, getMainHandler } from "../src/handlers/index.js";
 import { MemoryStore } from "../src/storage/memoryStore.js";
@@ -29,8 +29,10 @@ describe("mail persistence and client protocol", () => {
       has_item: true,
     };
     await store.savePlayer(uid, { version: 3, friend_code: 100000001, mails: [mail] });
+    const saveSpy = vi.spyOn(store, "savePlayer");
 
     expect((await call(store, MAIN_CMD.RECEIVE_NEW_MAIL)).mails).toEqual([mail]);
+    expect(saveSpy).not.toHaveBeenCalled();
     const flat = serializeUserdata({
       friend_code: 100000001,
       mails: [mail],

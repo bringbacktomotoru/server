@@ -296,7 +296,7 @@ describe("server client-parity fixes (P0/P1/P2)", () => {
       panel_mission_id: 201,
     });
     expect(reward201.ret).toBe(RESPONSE_SUCCEED);
-    expect(reward201.reward).toBe("[]");
+    expect(reward201).not.toHaveProperty("reward");
     expect(JSON.parse(reward201.new_panel_mission_ids)).toEqual([202]);
     expect(reward201.set_panel_mission_id).toBe(202);
     saved = await store.getPlayer(uid);
@@ -352,23 +352,71 @@ describe("server client-parity fixes (P0/P1/P2)", () => {
     expect(saved.item_boosts[0].id).toBe(30);
 
     // P2-11: RENTAL_COSTUME
-    const rental = await callMain(store, uid, MAIN_CMD.RENTAL_COSTUME, [202001, 1, 500]);
+    const rental = await callMain(store, uid, MAIN_CMD.RENTAL_COSTUME, [109001, 1, 500]);
     expect(rental.ret).toBe(RESPONSE_SUCCEED);
     expect(rental.time_limit).toBe(rental.server_time + 30);
     saved = await store.getPlayer(uid);
     expect(saved.gmoney).toBe(4500);
-    expect(saved.characters.find((c) => c.id === 1).rentals["202001"]).toEqual({
-      id: 1,
+    expect(saved.characters.find((c) => c.id === 1).rentals["109001"]).toEqual({
+      id: 202001,
       time_limit: rental.time_limit,
     });
 
-    // P2-12: COSTUMEREQUEST_RECIEVE / TIMEOUT + serializeUserdata
-    await callMain(store, uid, MAIN_CMD.COSTUMEREQUEST_RECIEVE, { costume_id: 109001, quest_id: 7, event_index: 1 });
+    // P2-12: COSTUMEREQUEST_FIRST / RECIEVE / TIMEOUT + serializeUserdata
+    const invalidReq = await callMain(store, uid, MAIN_CMD.COSTUMEREQUEST_RECIEVE, { costume_id: 0, quest_id: 7 });
+    expect(invalidReq.ret).toBe(RESPONSE_ERROR_OTHERS);
+    const firstReq = await callMain(store, uid, MAIN_CMD.COSTUMEREQUEST_FIRST, { costume_id: 109001, quest_id: 7 });
+    expect(firstReq.ret).toBe(RESPONSE_SUCCEED);
     saved = await store.getPlayer(uid);
     expect(saved.costume_requests).toHaveLength(1);
+    expect(saved.costume_requests[0]).toMatchObject({ id: 7, costume_id: 109001, state: 1, event_index: -1 });
+    const origStartTime = saved.costume_requests[0].start_time;
+    const origTargetId = saved.costume_requests[0].target_id;
+    await callMain(store, uid, MAIN_CMD.COSTUMEREQUEST_RECIEVE, { costume_id: 109001, request_id: 7, event_index: 1 });
+    saved = await store.getPlayer(uid);
+    expect(saved.costume_requests).toHaveLength(1);
+    expect(saved.costume_requests[0].state).toBe(2);
+    expect(saved.costume_requests[0].event_index).toBe(1);
+    expect(saved.costume_requests[0].start_time).toBe(origStartTime);
+    expect(saved.costume_requests[0].target_id).toBe(origTargetId);
     expect(serializeUserdata(saved)).toContain(109001);
     await callMain(store, uid, MAIN_CMD.COSTUMEREQUEST_TIMEOUT, { costume_ids: [109001], request_ids: [7] });
     expect((await store.getPlayer(uid)).costume_requests).toHaveLength(0);
+
+    // P2-12b: PAT_COSTUME updates pat_time, pat_power, pat_mood, health & enforces cooldown/power
+    saved = await store.getPlayer(uid);
+    const patTarget = saved.costumes.find((c) => c.id === 109001);
+    patTarget.pat_time = 0;
+    patTarget.pat_power = 2;
+    patTarget.pat_mood = 0;
+    patTarget.health = 0;
+    await store.savePlayer(uid, saved);
+    const pat1 = await callMain(store, uid, MAIN_CMD.PAT_COSTUME, 109001);
+    expect(pat1.ret).toBe(RESPONSE_SUCCEED);
+    expect(pat1.pat_power).toBe(1);
+    expect(pat1.health).toBe(1);
+    expect(pat1.pat_time).toBeGreaterThan(0);
+    // Immediate repeat hits 1s cooldown without draining power further
+    const patCooldown = await callMain(store, uid, MAIN_CMD.PAT_COSTUME, 109001);
+    expect(patCooldown.ret).toBe(RESPONSE_SUCCEED);
+    expect(patCooldown.pat_power).toBe(1);
+    expect(patCooldown.health).toBe(1);
+    // After 10s (< PAT_MOOD_UP), mood increments and power decrements to 0
+    saved = await store.getPlayer(uid);
+    const cAfter = saved.costumes.find((c) => c.id === 109001);
+    cAfter.pat_time = pat1.pat_time - 10;
+    await store.savePlayer(uid, saved);
+    const pat2 = await callMain(store, uid, MAIN_CMD.PAT_COSTUME, 109001);
+    expect(pat2.ret).toBe(RESPONSE_SUCCEED);
+    expect(pat2.pat_power).toBe(0);
+    expect(pat2.pat_mood).toBe(1);
+    expect(pat2.health).toBe(2);
+    // With 0 power (and past cooldown), returns error
+    saved = await store.getPlayer(uid);
+    saved.costumes.find((c) => c.id === 109001).pat_time = pat2.pat_time - 10;
+    await store.savePlayer(uid, saved);
+    const patEmpty = await callMain(store, uid, MAIN_CMD.PAT_COSTUME, 109001);
+    expect(patEmpty.ret).toBe(RESPONSE_ERROR_OTHERS);
 
     // P2-13: CHARA_MOTION_REWARD
     expect((await callMain(store, uid, MAIN_CMD.CHARA_MOTION_REWARD, 1)).ret).toBe(RESPONSE_SUCCEED);
@@ -414,5 +462,280 @@ describe("server client-parity fixes (P0/P1/P2)", () => {
     const reward3 = JSON.parse(workDone.reward3);
     expect(reward3[1]).toBe(5);
     expect(reward3[4]).toBe(1);
+  });
+
+  it("END_TUTORIAL grants panel 101 on id 8 when missing and omits set_panel_mission_id otherwise", async () => {
+    const store = new MemoryStore();
+    const uid = "p2-end-tutorial";
+    const { ud } = await loadOrCreateUser(store, uid);
+    ud.panel_missions = [];
+    ud.room_edits[0].panel_mission_id = -1;
+    await store.savePlayer(uid, ud);
+
+    const withoutLimit = await callMain(store, uid, MAIN_CMD.END_TUTORIAL, { ids: [1, 2] });
+    expect(withoutLimit.ret).toBe(RESPONSE_SUCCEED);
+    expect(withoutLimit.new_panel_mission_ids).toBe("[]");
+    expect(withoutLimit).not.toHaveProperty("set_panel_mission_id");
+
+    const withLimit = await callMain(store, uid, MAIN_CMD.END_TUTORIAL, { ids: [8] });
+    expect(withLimit.ret).toBe(RESPONSE_SUCCEED);
+    expect(withLimit.new_panel_mission_ids).toBe("[101]");
+    expect(withLimit.set_panel_mission_id).toBe(101);
+    const saved = await store.getPlayer(uid);
+    expect(saved.panel_missions.some((pm) => pm.id === 101)).toBe(true);
+    expect(saved.room_edits[0].panel_mission_id).toBe(101);
+
+    const repeat = await callMain(store, uid, MAIN_CMD.END_TUTORIAL, { ids: [8] });
+    expect(repeat.new_panel_mission_ids).toBe("[]");
+    expect(repeat).not.toHaveProperty("set_panel_mission_id");
+  });
+
+  it("PRODUCT_UPDATE auto-transitions elapsed type-1 productions, PRODUCT_FINISH clears type-1 products even early, and PRODUCT_REWARDSTATE_CHANGE always includes finished_uids", async () => {
+    const store = new MemoryStore();
+    const uid = "p2-product-parity";
+    const { ud } = await loadOrCreateUser(store, uid);
+    const now = gameServerTime();
+    ud.furnitures[0].product = {
+      uid: 1,
+      type: 1,
+      id: 1,
+      start_time: now,
+      product_time: 300,
+      state: 2,
+      costume_id_list: [109001],
+      room_index: 0,
+      has_motion_reward: false,
+      reward_states: [0, 1, 2, 3],
+      tapped_num: 0,
+      pool_tap_num: 0,
+    };
+    ud.furnitures[1].product = {
+      uid: 2,
+      type: 1,
+      id: 1,
+      start_time: now - 305,
+      product_time: 300,
+      state: 2,
+      costume_id_list: [109001],
+      room_index: 0,
+      has_motion_reward: false,
+      reward_states: [2, 3],
+      tapped_num: 0,
+      pool_tap_num: 0,
+    };
+    await store.savePlayer(uid, ud);
+
+    // Early PRODUCT_FINISH (before start_time + product_time) succeeds and deletes furniture.product
+    const finishRes = await callMain(store, uid, MAIN_CMD.PRODUCT_FINISH, {
+      uids: [1],
+      pool_taps: [17],
+    });
+    expect(finishRes.ret).toBe(RESPONSE_SUCCEED);
+    let saved = await store.getPlayer(uid);
+    expect(saved.furnitures[0].product).toBeUndefined();
+
+    // PRODUCT_UPDATE auto-transitions remaining elapsed type-1 production (uid 2) and persists
+    const updRes = await callMain(store, uid, MAIN_CMD.PRODUCT_UPDATE);
+    expect(updRes.ret).toBe(RESPONSE_SUCCEED);
+    expect(updRes.production_list.find((p) => p.uid === 2).state).toBe(3);
+    saved = await store.getPlayer(uid);
+    expect(saved.furnitures[1].product.state).toBe(3);
+
+    // PRODUCT_REWARDSTATE_CHANGE always includes finished_uids (null when none finished, JSON array otherwise)
+    const noAdvance = await callMain(store, uid, MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE, {
+      uids: [1],
+      new_reward_states: [3],
+    });
+    expect(noAdvance).toHaveProperty("finished_uids", null);
+
+    const advance = await callMain(store, uid, MAIN_CMD.PRODUCT_REWARDSTATE_CHANGE, {
+      uids: [2],
+      new_reward_states: [3],
+    });
+    expect(JSON.parse(advance.finished_uids)).toEqual([2]);
+  });
+
+  it("Tutorial 3 (uid=1) -> Tutorial 12 (uid=104) costume reuse succeeds via PRODUCT_FINISH clearing and PRODUCT_START eviction", async () => {
+    const store = new MemoryStore();
+    const uid = "tutorial-prod-reuse";
+    const { ud } = await loadOrCreateUser(store, uid);
+    ud.furnitures.push({
+      furniture_id: 8407,
+      uid: 104,
+      exp: 0,
+      level: 1,
+      current_view_index: 0,
+      product_type: 0,
+      room_id: 1,
+    });
+    ud.costumes.push({
+      id: 108002,
+      exp: 0,
+      level: 1,
+      health: 100,
+      pat_time: 0,
+      pat_power: 3,
+      pat_mood: 0,
+      closet_time: -1,
+      motions: [],
+    });
+    await store.savePlayer(uid, ud);
+
+    // Tutorial 3: start production on furniture uid=1 with costume 109001
+    const tut3Start = await callMain(store, uid, MAIN_CMD.PRODUCT_START, {
+      uid: 1,
+      costumeIds: [109001],
+      roomIndex: 0,
+    });
+    expect(tut3Start.ret).toBe(RESPONSE_SUCCEED);
+
+    // Early PRODUCT_FINISH (isRewardStateAllEnd / cancelProductList) frees uid=1 and costume 109001
+    const tut3Finish = await callMain(store, uid, MAIN_CMD.PRODUCT_FINISH, {
+      uids: [1],
+      pool_taps: [0],
+    });
+    expect(tut3Finish.ret).toBe(RESPONSE_SUCCEED);
+    let saved = await store.getPlayer(uid);
+    expect(saved.furnitures.find((f) => f.uid === 1).product).toBeUndefined();
+
+    // Tutorial 12: start production on uid=104 with costume 109001 succeeds
+    const tut12Start = await callMain(store, uid, MAIN_CMD.PRODUCT_START, {
+      uid: 104,
+      costumeIds: [109001],
+      roomIndex: 0,
+    });
+    expect(tut12Start.ret).toBe(RESPONSE_SUCCEED);
+
+    // Even without PRODUCT_FINISH on uid=104, starting uid=1 with [109001] evicts 109001 from uid=104 and deletes empty product
+    const evictSingle = await callMain(store, uid, MAIN_CMD.PRODUCT_START, {
+      uid: 1,
+      costumeIds: [109001],
+      roomIndex: 0,
+    });
+    expect(evictSingle.ret).toBe(RESPONSE_SUCCEED);
+    saved = await store.getPlayer(uid);
+    expect(saved.furnitures.find((f) => f.uid === 104).product).toBeUndefined();
+    expect(saved.furnitures.find((f) => f.uid === 1).product.costume_id_list).toEqual([109001]);
+
+    // Overwriting a stale/state=3 type=1 product on the same target furniture succeeds cleanly
+    saved.furnitures.find((f) => f.uid === 1).product.state = 3;
+    saved.furnitures.find((f) => f.uid === 1).product.costume_id_list = [109001, 108002];
+    await store.savePlayer(uid, saved);
+    const overwriteSame = await callMain(store, uid, MAIN_CMD.PRODUCT_START, {
+      uid: 1,
+      costumeIds: [109001, 108002],
+      roomIndex: 0,
+    });
+    expect(overwriteSame.ret).toBe(RESPONSE_SUCCEED);
+
+    // Partial eviction: starting uid=104 with [109001] removes 109001 from uid=1 but keeps [108002]
+    const evictPartial = await callMain(store, uid, MAIN_CMD.PRODUCT_START, {
+      uid: 104,
+      costumeIds: [109001],
+      roomIndex: 0,
+    });
+    expect(evictPartial.ret).toBe(RESPONSE_SUCCEED);
+    saved = await store.getPlayer(uid);
+    expect(saved.furnitures.find((f) => f.uid === 1).product.costume_id_list).toEqual([108002]);
+    expect(saved.furnitures.find((f) => f.uid === 104).product.costume_id_list).toEqual([109001]);
+
+    // Unowned costume still rejects without evicting existing products
+    const unowned = await callMain(store, uid, MAIN_CMD.PRODUCT_START, {
+      uid: 1,
+      costumeIds: [999999],
+      roomIndex: 0,
+    });
+    expect(unowned.ret).toBe(-1);
+    saved = await store.getPlayer(uid);
+    expect(saved.furnitures.find((f) => f.uid === 104).product.costume_id_list).toEqual([109001]);
+
+    // Type=2 levelup in progress on target furniture still rejects PRODUCT_START
+    saved.furnitures.find((f) => f.uid === 104).product.type = 2;
+    await store.savePlayer(uid, saved);
+    const blockedByLevelup = await callMain(store, uid, MAIN_CMD.PRODUCT_START, {
+      uid: 104,
+      costumeIds: [109001],
+      roomIndex: 0,
+    });
+    expect(blockedByLevelup.ret).toBe(-1);
+  });
+
+  it("ADD_POOL_HAPINESS pays both uid=-1 attract taps and uid>0 capped heart balloon taps", async () => {
+    const store = new MemoryStore();
+    const uid = "p2-pool-hapiness";
+    const { ud } = await loadOrCreateUser(store, uid);
+    // Default user has 8401 (uid=1, prod_id=1, cap=30) and 1703 (uid=2, no prod_id, default cap=30).
+    // Add 909 (uid=3, prod_id=2, cap=40) and 8407 (uid=4, prod_id=4, cap=45) -> 4 distinct furniture IDs * 5 = 20 tap_hapiness.
+    ud.furnitures.push(
+      { furniture_id: 909, uid: 3, room_id: 1 },
+      { furniture_id: 8407, uid: 4, room_id: 1 },
+    );
+    await store.savePlayer(uid, ud);
+    const startGm = ud.gmoney;
+
+    // uid=-1: max(1, floor(20/10)) = 2 GM/tap * 3 = 6
+    // uid=1 (prod 1 cap 30): taps=50 capped to 30 * 20 = 600
+    // uid=4 (prod 4 cap 45): taps=50 capped to 45 * 20 = 900
+    // uid=999 (non-existent): ignored = 0
+    const res = await callMain(store, uid, MAIN_CMD.ADD_POOL_HAPINESS, {
+      furniture_uids: [-1, 1, 4, 999],
+      tap_nums: [3, 50, 50, 10],
+    });
+    expect(res.ret).toBe(RESPONSE_SUCCEED);
+    const saved = await store.getPlayer(uid);
+    expect(saved.gmoney).toBe(startGm + 6 + 600 + 900);
+  });
+
+  it("RECIEVE_AD_VIDEO_REWARD awards 100 Free RM up to 5 times per UTC day and resets on next UTC day", async () => {
+    const store = new MemoryStore();
+    const uid = "p2-ad-video";
+    const { ud } = await loadOrCreateUser(store, uid);
+    const startFreerm = ud.freerm;
+    const startGm = ud.gmoney;
+
+    for (let i = 1; i <= 5; i++) {
+      const r = await callMain(store, uid, MAIN_CMD.RECIEVE_AD_VIDEO_REWARD);
+      expect(r.ret).toBe(RESPONSE_SUCCEED);
+      expect(r.last_time).toBeGreaterThan(0);
+    }
+    let saved = await store.getPlayer(uid);
+    expect(saved.freerm).toBe(startFreerm + 500);
+    expect(saved.gmoney).toBe(startGm);
+    expect(saved.ad_video_watch_count).toBe(5);
+
+    // 6th watch on same UTC day rejected
+    const sixth = await callMain(store, uid, MAIN_CMD.RECIEVE_AD_VIDEO_REWARD);
+    expect(sixth.ret).toBe(RESPONSE_ERROR_OTHERS);
+    expect((await store.getPlayer(uid)).freerm).toBe(startFreerm + 500);
+
+    // Simulate previous watch on previous UTC day -> resets count to 1
+    saved.last_ad_video_watch_time -= 86400;
+    await store.savePlayer(uid, saved);
+    const nextDay = await callMain(store, uid, MAIN_CMD.RECIEVE_AD_VIDEO_REWARD);
+    expect(nextDay.ret).toBe(RESPONSE_SUCCEED);
+    saved = await store.getPlayer(uid);
+    expect(saved.freerm).toBe(startFreerm + 600);
+    expect(saved.ad_video_watch_count).toBe(1);
+  });
+
+  it("CHARGE_RM supports full IAP catalog, bonus_rm, and idempotent room unlock", async () => {
+    const store = new MemoryStore();
+    const uid = "p2-charge-rm";
+    const { ud } = await loadOrCreateUser(store, uid);
+    const baseFreerm = ud.freerm;
+
+    const rm36 = await callMain(store, uid, MAIN_CMD.CHARGE_RM, { productId: "rm36" });
+    expect(rm36).toMatchObject({ ret: RESPONSE_SUCCEED, add_room: -1, add_rm: 240, bonus_rm: 120, productIds: "rm36" });
+    expect((await store.getPlayer(uid)).freerm).toBe(baseFreerm + 360);
+
+    const rm9800 = await callMain(store, uid, MAIN_CMD.CHARGE_RM, { productId: "cyberstep.cssp.rm9800" });
+    expect(rm9800).toMatchObject({ ret: RESPONSE_SUCCEED, add_room: -1, add_rm: 7200000, bonus_rm: 0 });
+    expect((await store.getPlayer(uid)).freerm).toBe(baseFreerm + 360 + 7200000);
+
+    const room2First = await callMain(store, uid, MAIN_CMD.CHARGE_RM, { productId: "com.cyberstep.cssp.room2s" });
+    expect(room2First).toMatchObject({ ret: RESPONSE_SUCCEED, add_room: 2 });
+
+    const room2Second = await callMain(store, uid, MAIN_CMD.CHARGE_RM, { productId: "com.cyberstep.cssp.room2s" });
+    expect(room2Second).toMatchObject({ ret: RESPONSE_SUCCEED, add_room: -1, add_rm: 0, bonus_rm: 0 });
   });
 });

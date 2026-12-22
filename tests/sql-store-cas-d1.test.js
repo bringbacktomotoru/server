@@ -90,4 +90,24 @@ describe("SqlStore CAS against D1 semantics", () => {
       .rejects.toBe(d1Error);
     expect(run).toHaveBeenCalledOnce();
   });
+
+  it("stores string report payloads without double JSON.stringify", async () => {
+    const bound = [];
+    const run = vi.fn().mockResolvedValue({ meta: { changes: 1 } });
+    const db = {
+      prepare: vi.fn().mockReturnValue({
+        bind: (...values) => {
+          bound.push(values);
+          return { run };
+        },
+      }),
+    };
+    const store = new SqlStore(db);
+    await store.saveReport("u1", 2, '{"msg":"hello"}');
+    await store.saveReport("u1", 2, { msg: "obj" });
+
+    expect(bound[0][2]).toBe('{"msg":"hello"}');
+    expect(bound[1][2]).toBe('{"msg":"obj"}');
+    expect(run).toHaveBeenCalledTimes(2);
+  });
 });

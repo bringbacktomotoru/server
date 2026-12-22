@@ -11,7 +11,7 @@ import {
 } from "../src/domain/workCatalog.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const gameConf = path.resolve(here, "../../../game/game/squirrel/project/conf");
+const gameConf = path.resolve(here, "../../game/game/squirrel/project/conf");
 const settingsPath = path.join(gameConf, "costume_action.conf.sq");
 const costumesPath = path.join(gameConf, "costumes.conf.sq");
 const healthPath = path.join(gameConf, "costume_health.conf.sq");

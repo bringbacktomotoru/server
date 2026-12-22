@@ -219,3 +219,18 @@ export const FURNITURE_PRODUCTION_IDS = new Map([
   [13901, 1],
   [14001, 1]
 ]);
+
+export const PRODUCTION_SETTINGS = Object.freeze({
+  1: Object.freeze({ product_time: 300, tap_nums: Object.freeze([30]), wait_taps: Object.freeze([10]), limit_tap_time: 290 }),
+  2: Object.freeze({ product_time: 300, tap_nums: Object.freeze([20, 20]), wait_taps: Object.freeze([10, 20]), limit_tap_time: 290 }),
+  3: Object.freeze({ product_time: 300, tap_nums: Object.freeze([15, 15, 15]), wait_taps: Object.freeze([10, 25, 40]), limit_tap_time: 290 }),
+  4: Object.freeze({ product_time: 300, tap_nums: Object.freeze([15, 15, 15]), wait_taps: Object.freeze([20, 40, 60]), limit_tap_time: 290 }),
+});
+
+/**
+ * Total heart-balloon tap cap for a production_id from ProductionSetting.tap_nums.
+ */
+export function maxTapsForProduction(productionId, fallback = 30) {
+  const setting = PRODUCTION_SETTINGS[Number(productionId)];
+  return setting ? setting.tap_nums.reduce((sum, n) => sum + n, 0) : fallback;
+}

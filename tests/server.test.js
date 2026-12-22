@@ -520,6 +520,7 @@ describe("Tomoserver E2E protocol & handlers", () => {
     const expectedRejectCmds = new Set([
       MAIN_CMD.LEVEL_UP_COSTUME,
       MAIN_CMD.RENTAL_COSTUME,
+      MAIN_CMD.COSTUMEREQUEST_RECIEVE,
       MAIN_CMD.PRODUCT_START,
       MAIN_CMD.PRODUCT_COMPLETE,
       MAIN_CMD.PRODUCT_SHORTEN,

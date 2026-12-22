@@ -4,6 +4,7 @@
 
 import { MAIN_CMD, RESPONSE_SUCCEED } from "../constants.js";
 import { getGameRule } from "../domain/gameSettings.js";
+import { createPanelMissionEntry } from "../domain/panelMissionCatalog.js";
 import {
   addGm,
   gameServerTime,
@@ -114,14 +115,34 @@ export function registerSessionHandlers() {
         changed = true;
       }
     }
+
+    const TUTORIAL_LIMIT_PANEL_MISSION = 8;
+    let grantedPanel101 = false;
+    if (idsToAdd.includes(TUTORIAL_LIMIT_PANEL_MISSION)) {
+      if (!Array.isArray(ud.panel_missions)) ud.panel_missions = [];
+      if (!ud.panel_missions.some((pm) => Number(pm?.id) === 101)) {
+        const entry = createPanelMissionEntry(101);
+        if (entry) {
+          ud.panel_missions.push(entry);
+          if (Array.isArray(ud.room_edits) && ud.room_edits.length > 0) {
+            ud.room_edits[0].panel_mission_id = 101;
+          }
+          changed = true;
+          grantedPanel101 = true;
+        }
+      }
+    }
+
     if (changed) {
       await store.savePlayer(uid, ud);
     }
 
-    return makeMainResponse(MAIN_CMD.END_TUTORIAL, {
-      new_panel_mission_ids: "[]",
-      set_panel_mission_id: -1,
-    });
+    return makeMainResponse(
+      MAIN_CMD.END_TUTORIAL,
+      grantedPanel101
+        ? { new_panel_mission_ids: "[101]", set_panel_mission_id: 101 }
+        : { new_panel_mission_ids: "[]" },
+    );
   });
 
   registerMain(MAIN_CMD.TUTORIAL_ADD_HAPINESS, async ({ store, uid, config }) => {
